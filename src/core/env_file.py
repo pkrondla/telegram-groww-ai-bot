@@ -100,6 +100,77 @@ def persist_env_bool(key: str, value: bool, path: Path | None = None) -> bool:
     return False
 
 
+def telegram_chats_path(db_path: str | None = None) -> Path:
+    """Runtime override file beside the SQLite database."""
+    raw = str(db_path if db_path is not None else (os.getenv("DB_PATH") or "trading_bot.db"))
+    return Path(raw).expanduser().parent / "telegram_chats.json"
+
+
+def parse_chat_id(raw) -> int | None:
+    """Telegram chat ids are non-zero integers. Channel ids are negative."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw != 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    return value if value != 0 else None
+
+
+_CHAT_FILE_KEYS = {
+    "signal_chat_id": ("TELEGRAM_SIGNAL_CHAT_ID", "TELEGRAM_TARGET_CHAT_ID"),
+    "alerts_chat_id": ("TELEGRAM_ALERTS_CHAT_ID",),
+    "command_chat_id": ("TELEGRAM_COMMAND_CHAT_ID",),
+}
+
+
+def load_telegram_chat_overrides(db_path: str | None = None) -> None:
+    """
+    Apply admin-command chat ids over process env.
+
+    The file lives next to the database so a restart keeps CHANNEL SIGNAL /
+    ALERTS / COMMANDS changes, including on the Azure Files mount.
+    """
+    path = telegram_chats_path(db_path)
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    for json_key, env_keys in _CHAT_FILE_KEYS.items():
+        chat_id = parse_chat_id(data.get(json_key))
+        if chat_id is None:
+            continue
+        for env_key in env_keys:
+            os.environ[env_key] = str(chat_id)
+
+
+def save_telegram_chats(
+    *,
+    signal_chat_id: int | None,
+    alerts_chat_id: int | None,
+    command_chat_id: int | None,
+    db_path: str | None = None,
+) -> Path:
+    path = telegram_chats_path(db_path)
+    payload = {
+        "signal_chat_id": signal_chat_id,
+        "alerts_chat_id": alerts_chat_id,
+        "command_chat_id": command_chat_id,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def persist_account_capital(
     raw_json: str,
     capital_inr: float,

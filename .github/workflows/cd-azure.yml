@@ -59,6 +59,9 @@ jobs:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_TARGET_CHAT_ID: ${{ secrets.TELEGRAM_TARGET_CHAT_ID }}
+          TELEGRAM_SIGNAL_CHAT_ID: ${{ vars.TELEGRAM_SIGNAL_CHAT_ID || secrets.TELEGRAM_SIGNAL_CHAT_ID }}
+          TELEGRAM_ALERTS_CHAT_ID: ${{ vars.TELEGRAM_ALERTS_CHAT_ID || secrets.TELEGRAM_ALERTS_CHAT_ID }}
+          TELEGRAM_COMMAND_CHAT_ID: ${{ vars.TELEGRAM_COMMAND_CHAT_ID || secrets.TELEGRAM_COMMAND_CHAT_ID }}
           TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -253,6 +256,19 @@ jobs:
             params["parameters"]["appEnv"]["value"].extend(
                 {"name": name, "value": os.environ[name]} for name in plain_env_names
             )
+            optional_chat_secrets = {
+                "TELEGRAM_SIGNAL_CHAT_ID": "telegram-signal-chat-id",
+                "TELEGRAM_ALERTS_CHAT_ID": "telegram-alerts-chat-id",
+                "TELEGRAM_COMMAND_CHAT_ID": "telegram-command-chat-id",
+            }
+            for env_name, secret_name in optional_chat_secrets.items():
+                value = str(os.environ.get(env_name) or "").strip()
+                if not value:
+                    continue
+                params["parameters"]["appSecrets"]["value"][secret_name] = value
+                params["parameters"]["appEnv"]["value"].append(
+                    {"name": env_name, "secretRef": secret_name}
+                )
 
             with open("infra/azure/main.parameters.generated.json", "w", encoding="utf-8") as f:
                 json.dump(params, f)

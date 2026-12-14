@@ -34,6 +34,7 @@ session_name.session-journal
 *.session
 *.session-journal
 trading_bot.db
+telegram_chats.json
 scripts/trading_bot.db
 trading_bot.db-shm
 trading_bot.db-wal

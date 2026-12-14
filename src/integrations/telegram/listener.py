@@ -1,10 +1,12 @@
 from telethon import TelegramClient, events
 import asyncio
 import datetime
-import re
 import hashlib
+import json
+import re
 import sqlite3
 import pytz
+import requests
 from src.core.config import Config
 from src.core import env_file
 from src.core.logger import logger
@@ -82,7 +84,59 @@ def is_foreign_bot_private_chat(
     return bool(chat_is_bot)
 
 
-# Admin override commands (sent by admin to their own chat or bot)
+def same_chat_id(left, right) -> bool:
+    try:
+        if left is None or right is None:
+            return False
+        return int(left) == int(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def should_forward_signal_message(signal_chat_id, alerts_chat_id) -> bool:
+    """Copy signal-channel text into alerts only when the two chats differ."""
+    if signal_chat_id is None:
+        return False
+    return not same_chat_id(signal_chat_id, alerts_chat_id)
+
+
+def is_own_bot_sender(sender_id, bot_token, *, via_bot_id=None) -> bool:
+    bot_id = bot_user_id_from_token(bot_token)
+    if bot_id is None:
+        return False
+    return same_chat_id(sender_id, bot_id) or same_chat_id(via_bot_id, bot_id)
+
+
+def is_bot_generated_text(text: str) -> bool:
+    """Error alerts posted by the logging handler, which bypass Notifier."""
+    return str(text or "").lstrip().startswith("❌ BOT ERROR ALERT")
+
+
+def authorized_bot_command_text(update: dict, *, command_chat_id, admin_id) -> str | None:
+    """
+    Text of an admin command from a Bot API update.
+
+    Accepted only in the command chat and only from the admin user.
+    Private admin DMs have no separate sender when Telegram omits ``from``.
+    """
+    if not isinstance(update, dict):
+        return None
+    msg = update.get("message") or update.get("channel_post")
+    if not isinstance(msg, dict):
+        return None
+    chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+    if not same_chat_id(chat.get("id"), command_chat_id):
+        return None
+    sender = (msg.get("from") or {}).get("id") if isinstance(msg.get("from"), dict) else None
+    if sender is None and same_chat_id(chat.get("id"), admin_id):
+        sender = admin_id
+    if not same_chat_id(sender, admin_id):
+        return None
+    text = str(msg.get("text") or msg.get("caption") or "").strip()
+    return text or None
+
+
+# Admin override commands (sent to the admin bot, or the user session when no bot token)
 _OVERRIDE_COMMANDS = {
     "PAUSE":    "pause",
     "RESUME":   "resume",
@@ -145,7 +199,6 @@ class BotListener:
         self.api_id = Config.API_ID
         self.api_hash = Config.API_HASH
         self.session_name = Config.SESSION_PATH
-        self.target_chat_id = Config.TARGET_CHAT_ID
         # Open the SQLite session only when connecting. Holding it open during
         # Groww init is a long-lived lock that collides with leftover processes.
         self.client = None
@@ -159,6 +212,11 @@ class BotListener:
         self._groww_ready_last_state: dict[str, bool] = {}
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
+
+    @property
+    def target_chat_id(self):
+        """Signal channel. Read live so CHANNEL SIGNAL applies without a restart."""
+        return Config.signal_chat_id()
 
     @staticmethod
     def _parse_hhmm_ist(raw: str) -> tuple[int, int] | None:
@@ -573,6 +631,21 @@ class BotListener:
         )
         if m_invest_one:
             return f"investment_set:{m_invest_one.group(1)}:{m_invest_one.group(2)}"
+        if t in ("CHANNELS", "CHANNEL", "CHATS"):
+            return "channels_status"
+        m_channel = re.fullmatch(
+            r"CHANNEL\s+(SIGNAL|ALERTS|ALERT|COMMANDS|COMMAND)\s+(-?\d+)",
+            t,
+        )
+        if m_channel:
+            role = {
+                "SIGNAL": "signal",
+                "ALERTS": "alerts",
+                "ALERT": "alerts",
+                "COMMANDS": "commands",
+                "COMMAND": "commands",
+            }[m_channel.group(1)]
+            return f"channel_set:{role}:{m_channel.group(2)}"
         for cmd in _OVERRIDE_COMMANDS:
             if t == cmd:
                 return _OVERRIDE_COMMANDS[cmd]
@@ -621,6 +694,30 @@ class BotListener:
             lines.append(extra)
         return "\n".join(lines)
 
+    @staticmethod
+    def _channels_status_text(note: str = "") -> str:
+        signal_id = Config.signal_chat_id()
+        alerts_id = Config.alerts_chat_id()
+        command_id = Config.command_chat_id()
+        lines = [
+            "Telegram chats",
+            f"Signal: {signal_id}",
+            f"Alerts: {alerts_id}",
+            f"Commands: {command_id}",
+            f"Admin user: {Config.ADMIN_ID}",
+        ]
+        if same_chat_id(signal_id, alerts_id):
+            lines.append("Signal and alerts use the same channel.")
+        lines.append("")
+        lines.append("CHANNEL SIGNAL <id>")
+        lines.append("CHANNEL ALERTS <id>")
+        lines.append("CHANNEL COMMANDS <id>")
+        lines.append("Commands are accepted only from the admin user in the command chat.")
+        lines.append("Replies are posted to the alerts channel.")
+        if note:
+            lines.append(note)
+        return "\n".join(lines)
+
     async def _apply_fno_gates(self, *, index: bool | None = None, stock: bool | None = None):
         written = False
         if index is not None:
@@ -649,7 +746,36 @@ class BotListener:
             f"stock={Config.STOCK_FNO_ENABLED} persisted={written}"
         )
 
+    async def _dispatch_admin_text(self, text: str) -> bool:
+        """Run text as an admin command. Returns True when it matched a command."""
+        if not str(text or "").strip():
+            return False
+        override = self._parse_override(text)
+        if not override:
+            return False
+        logger.info(f"[STAGE 1] Admin override command: {override}")
+        await self._handle_override(override)
+        return True
+
     async def _handle_override(self, command: str):
+        if command == "channels_status":
+            await self.notifier.send(self._channels_status_text())
+            return
+        if command.startswith("channel_set:"):
+            parts = command.split(":", 2)
+            if len(parts) < 3:
+                await self.notifier.send("Invalid channel command.")
+                return
+            role = parts[1].strip().lower()
+            try:
+                chat_id = int(parts[2].strip())
+                note = Config.set_telegram_chat(role, chat_id)
+            except ValueError as e:
+                await self.notifier.send(f"Channel update failed: {e}")
+                return
+            await self.notifier.send(self._channels_status_text(note))
+            logger.info(f"[STAGE 1] Telegram {role} chat set to {chat_id}")
+            return
         if command == "pause":
             self.multi_account.pause_all()
             await self.notifier.send_status("PAUSED", "Bot will ignore all signals until RESUME.")
@@ -986,6 +1112,11 @@ class BotListener:
                 "Bot Command Help\n\n"
                 "Admin override commands\n"
                 "- HELP — show this help\n"
+                "- CHANNELS — show signal, alerts, and command chat ids\n"
+                "- CHANNEL SIGNAL <id> — channel to read trade calls from\n"
+                "- CHANNEL ALERTS <id> — channel for every bot alert (admin bot must be an admin)\n"
+                "- CHANNEL COMMANDS <id> — chat where the admin bot accepts commands\n"
+                "- Use the same id for SIGNAL and ALERTS to use one channel for both\n"
                 "- STATUS — bot state, dry-run, active/pending counts\n"
                 "- TRADES — list all active trades\n"
                 "- EXIT <TRADING_SYMBOL> — close one active trade\n"
@@ -1106,19 +1237,26 @@ class BotListener:
             )
             return
 
-        is_target_chat = (
-            event.chat_id == self.target_chat_id
-            or str(event.chat_id) == str(self.target_chat_id)
+        is_target_chat = same_chat_id(event.chat_id, self.target_chat_id)
+        is_admin_sender = same_chat_id(sender_id, Config.ADMIN_ID) or same_chat_id(
+            event.chat_id, Config.ADMIN_ID
         )
-        is_admin_context = (
-            event.chat_id == Config.ADMIN_ID
-            or str(event.chat_id) == str(Config.ADMIN_ID)
-            or sender_id == Config.ADMIN_ID
-            or str(sender_id) == str(Config.ADMIN_ID)
-        )
+        bot_commands = bool(str(Config.BOT_TOKEN or "").strip())
 
-        # Ignore unrelated chats; process only channel signals and admin-origin messages.
-        if not (is_target_chat or is_admin_context):
+        # Alerts posted into the signal channel (same id for signal and alerts)
+        # must not be parsed as trade calls.
+        if is_own_bot_sender(
+            sender_id,
+            Config.BOT_TOKEN,
+            via_bot_id=getattr(event, "via_bot_id", None),
+        ) or is_bot_generated_text(child_text) or self.notifier.is_recent_outgoing(child_text):
+            return
+
+        # Trade calls come only from the signal channel. With a bot token, admin
+        # commands are read by the bot poller, not by this user session.
+        if not is_target_chat:
+            if not bot_commands and is_admin_sender:
+                await self._dispatch_admin_text(child_text)
             return
 
         # Ignore blank/non-text messages early to avoid unnecessary parser/LLM calls.
@@ -1126,23 +1264,26 @@ class BotListener:
             logger.info("[STAGE 1] Empty message body — skipping parse.")
             return
 
-        # Forward every non-empty source-channel message to the admin bot verbatim.
-        # Gated on is_target_chat so admin-DM commands (HELP, STATUS, ...) are NOT echoed.
-        # Wrapped in try/except so a Bot API hiccup on the echo can never block the trading pipeline.
-        if is_target_chat:
+        # No bot token: keep accepting admin commands on the user session.
+        if not bot_commands and is_admin_sender and await self._dispatch_admin_text(child_text):
+            return
+
+        # Command chat is the signal channel: the bot executes the command.
+        if (
+            bot_commands
+            and same_chat_id(self.target_chat_id, Config.command_chat_id())
+            and same_chat_id(sender_id, Config.ADMIN_ID)
+            and self._parse_override(child_text)
+        ):
+            return
+
+        # Forward signal text to the alerts channel. Skip when both ids match,
+        # otherwise the copy would be posted back into the source channel.
+        if should_forward_signal_message(self.target_chat_id, Config.alerts_chat_id()):
             try:
                 await self.notifier.send_channel_echo(child_text)
             except Exception as e:
                 logger.warning(f"[STAGE 1] Channel echo failed (non-fatal): {e}")
-
-        # Admin override commands:
-        # accept when message is in admin chat OR sent by admin user (e.g. bot DM).
-        if is_admin_context:
-            override = self._parse_override(child_text)
-            if override:
-                logger.info(f"[STAGE 1] Admin override command: {override}")
-                await self._handle_override(override)
-                return
 
         if event.is_reply:
             is_reply = True
@@ -1343,6 +1484,88 @@ class BotListener:
                 await asyncio.sleep(wait)
         raise last_err
 
+    @staticmethod
+    def _bot_api(token: str, method: str, **params):
+        resp = requests.get(
+            f"https://api.telegram.org/bot{token}/{method}",
+            params=params,
+            timeout=35,
+        )
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise RuntimeError(f"Telegram {method} returned a non-JSON body") from e
+        if not data.get("ok"):
+            raise RuntimeError(str(data.get("description") or f"Telegram {method} failed"))
+        return data.get("result")
+
+    def _bot_skip_pending_updates(self, token: str) -> int:
+        """Drop updates queued before this process started so old commands do not replay."""
+        result = self._bot_api(
+            token,
+            "getUpdates",
+            timeout=0,
+            allowed_updates=json.dumps(["message", "channel_post"]),
+        )
+        if not result:
+            return 0
+        return int(result[-1]["update_id"]) + 1
+
+    def _bot_fetch_updates(self, token: str, offset: int) -> tuple[list, int]:
+        params = {
+            "timeout": 25,
+            "allowed_updates": json.dumps(["message", "channel_post"]),
+        }
+        if offset:
+            params["offset"] = offset
+        result = self._bot_api(token, "getUpdates", **params) or []
+        if result:
+            offset = int(result[-1]["update_id"]) + 1
+        return result, offset
+
+    async def _handle_bot_update(self, update: dict):
+        text = authorized_bot_command_text(
+            update,
+            command_chat_id=Config.command_chat_id(),
+            admin_id=Config.ADMIN_ID,
+        )
+        if not text:
+            return
+        await self._dispatch_admin_text(text)
+
+    async def _bot_command_poller(self):
+        """Read admin commands from the Telegram bot (Bot API getUpdates)."""
+        token = str(Config.BOT_TOKEN or "").strip()
+        if not token:
+            logger.info("Admin command bot disabled (TELEGRAM_BOT_TOKEN is not set).")
+            return
+        offset = 0
+        try:
+            # getUpdates does not deliver commands while a webhook is set.
+            await asyncio.to_thread(self._bot_api, token, "deleteWebhook")
+            offset = await asyncio.to_thread(self._bot_skip_pending_updates, token)
+        except Exception as e:
+            logger.warning(f"Admin command bot could not skip old updates: {e}")
+        logger.info(
+            "Admin command bot listening in chat %s (authorized user %s).",
+            Config.command_chat_id(),
+            Config.ADMIN_ID,
+        )
+        while not self._stop.is_set():
+            try:
+                updates, offset = await asyncio.to_thread(self._bot_fetch_updates, token, offset)
+            except Exception as e:
+                logger.warning(f"Admin command bot poll failed: {e}")
+                await asyncio.sleep(5)
+                continue
+            for update in updates:
+                if self._stop.is_set():
+                    return
+                try:
+                    await self._handle_bot_update(update)
+                except Exception as e:
+                    logger.error(f"Admin command failed: {e}")
+
     async def start(self):
         await self._start_telegram_client()
         self.notifier.set_client(self.client)
@@ -1357,21 +1580,37 @@ class BotListener:
         traders = [rt.trader for rt in self.multi_account.runtimes().values()]
         symbol_manager.refresh(traders=traders)
 
+        signal_id = self.target_chat_id
+        alerts_id = Config.alerts_chat_id()
+        command_id = Config.command_chat_id()
+        target_name = str(signal_id)
         try:
-            target_entity = await self.client.get_entity(self.target_chat_id)
-            admin_entity = await self.client.get_entity(Config.ADMIN_ID)
-            target_name = getattr(target_entity, "title", "Private Channel")
-            admin_name = f"{getattr(admin_entity, 'first_name', 'User')} {getattr(admin_entity, 'last_name', '')}"
-            logger.info(f"Connected to Telegram as: {(await self.client.get_me()).first_name}")
-            logger.info(f"📡 LISTENING TO: {target_name} ({self.target_chat_id})")
-            logger.info(f"🔔 NOTIFYING ADMIN: {admin_name} ({Config.ADMIN_ID})")
-            startup_detail = (
-                f"Monitoring signals from: {target_name}\n\n"
-                f"{_startup_command_reference()}"
-            )
+            target_entity = await self.client.get_entity(signal_id)
+            target_name = getattr(target_entity, "title", None) or target_name
+        except Exception as e:
+            logger.warning(f"Signal channel lookup failed for {signal_id}: {e}")
+        try:
+            me = await self.client.get_me()
+            logger.info(f"Connected to Telegram as: {getattr(me, 'first_name', '')}")
+        except Exception as e:
+            logger.warning(f"Telegram identity lookup failed: {e}")
+        logger.info(f"📡 SIGNAL CHANNEL: {target_name} ({signal_id})")
+        logger.info(f"🔔 ALERTS CHANNEL: {alerts_id}")
+        logger.info(f"🤖 COMMAND CHAT: {command_id} (admin user {Config.ADMIN_ID})")
+        same_note = ""
+        if same_chat_id(signal_id, alerts_id):
+            same_note = "\nSignal and alerts use the same channel."
+        startup_detail = (
+            f"Signals: {target_name} ({signal_id})\n"
+            f"Alerts: {alerts_id}\n"
+            f"Commands: {command_id}"
+            f"{same_note}\n\n"
+            f"{_startup_command_reference()}"
+        )
+        try:
             await self.notifier.send_status("STARTED", startup_detail)
         except Exception as e:
-            logger.warning(f"Metadata Fetch Error: {str(e)}")
+            logger.warning(f"Startup notification failed: {e}")
 
         self._tasks = [
             asyncio.create_task(self._scheduled_alerts()),
@@ -1382,10 +1621,11 @@ class BotListener:
             asyncio.create_task(self._active_trade_reconciler()),
             asyncio.create_task(self._auto_rearm_scheduler()),
             asyncio.create_task(self._groww_auth_watcher()),
+            asyncio.create_task(self._bot_command_poller()),
         ]
 
-        # Listen to both incoming and outgoing so admin commands typed from the
-        # same logged-in account (Saved Messages / bot DM) are also captured.
+        # User session reads the signal channel. Admin commands are delivered
+        # to the bot poller when TELEGRAM_BOT_TOKEN is set.
         @self.client.on(events.NewMessage())
         async def handler(event):
             await self._handle_message(event)

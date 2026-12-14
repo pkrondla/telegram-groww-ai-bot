@@ -122,6 +122,9 @@ Secret-backed variables:
 | `TELEGRAM_API_ID` | `telegram-api-id` |
 | `TELEGRAM_API_HASH` | `telegram-api-hash` |
 | `TELEGRAM_TARGET_CHAT_ID` | `telegram-target-chat-id` |
+| `TELEGRAM_SIGNAL_CHAT_ID` | `telegram-signal-chat-id` (optional alias for the signal channel) |
+| `TELEGRAM_ALERTS_CHAT_ID` | `telegram-alerts-chat-id` (optional; defaults to the admin private chat) |
+| `TELEGRAM_COMMAND_CHAT_ID` | `telegram-command-chat-id` (optional; defaults to the admin private chat) |
 | `TELEGRAM_ADMIN_ID` | `telegram-admin-id` |
 | `TELEGRAM_BOT_TOKEN` | `telegram-bot-token` |
 | `OPENAI_API_KEY` | `openai-api-key` |
@@ -213,9 +216,11 @@ The CD workflow needs these repository secrets:
 | `AZURE_SUBSCRIPTION_ID` | Dedicated Azure subscription ID for this environment, if not stored as a variable |
 | `TELEGRAM_API_ID` | Telegram API ID |
 | `TELEGRAM_API_HASH` | Telegram API hash |
-| `TELEGRAM_TARGET_CHAT_ID` | Telegram chat/channel ID to monitor |
-| `TELEGRAM_ADMIN_ID` | Telegram admin user ID |
-| `TELEGRAM_BOT_TOKEN` | Optional Telegram Bot API token for notifications |
+| `TELEGRAM_TARGET_CHAT_ID` | Signal channel id. Trade calls are read from this chat. `TELEGRAM_SIGNAL_CHAT_ID` is an optional alias |
+| `TELEGRAM_ALERTS_CHAT_ID` | Optional. Channel for every bot alert. The admin bot must be an administrator. Same value as the signal channel uses one channel for both. Defaults to the admin private chat |
+| `TELEGRAM_COMMAND_CHAT_ID` | Optional. Chat where the admin bot accepts commands. Defaults to the admin private chat |
+| `TELEGRAM_ADMIN_ID` | Telegram user id allowed to run admin commands |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot API token. Posts alerts and receives admin commands |
 | `OPENAI_API_KEY` | OpenAI API key |
 | `GROWW_ACCOUNTS_JSON` | Groww account configuration JSON (TOTP login, see below) |
 | `GHCR_USERNAME` | GitHub username or org that can read the GHCR package, needed for private packages |

@@ -1,6 +1,7 @@
 import os
 import sys
 from dotenv import load_dotenv
+from src.core.env_file import load_telegram_chat_overrides, parse_chat_id, save_telegram_chats, update_env_var, dotenv_path
 from src.trading.execution.accounts import AccountConfig, parse_accounts_json
 
 # Load all environment variables from .env
@@ -28,8 +29,14 @@ class Config:
     # at startup and back again on clean shutdown.  This lets Telethon work against a
     # local path (no SMB locking) while still surviving container restarts.
     SESSION_PERSISTENT_PATH = os.getenv("SESSION_PERSISTENT_PATH", "").strip()
-    TARGET_CHAT_ID = int(os.getenv("TELEGRAM_TARGET_CHAT_ID") or 0) or None
-    ADMIN_ID = int(os.getenv("TELEGRAM_ADMIN_ID") or 0) or None
+    # Signal channel. TELEGRAM_SIGNAL_CHAT_ID wins; TELEGRAM_TARGET_CHAT_ID remains
+    # the legacy name for the same chat.
+    TARGET_CHAT_ID = (
+        parse_chat_id(os.getenv("TELEGRAM_SIGNAL_CHAT_ID"))
+        or parse_chat_id(os.getenv("TELEGRAM_TARGET_CHAT_ID"))
+    )
+    # User allowed to send admin commands. Not the alerts channel.
+    ADMIN_ID = parse_chat_id(os.getenv("TELEGRAM_ADMIN_ID"))
     BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
     # OpenAI
@@ -237,4 +244,77 @@ class Config:
                     "(the secret shown when generating the Groww TOTP token)."
                 )
         return accounts
+
+    @classmethod
+    def signal_chat_id(cls) -> int | None:
+        """Channel the user session reads trade calls from."""
+        return (
+            parse_chat_id(os.getenv("TELEGRAM_SIGNAL_CHAT_ID"))
+            or parse_chat_id(os.getenv("TELEGRAM_TARGET_CHAT_ID"))
+            or (cls.TARGET_CHAT_ID if isinstance(cls.TARGET_CHAT_ID, int) else None)
+        )
+
+    @classmethod
+    def alerts_chat_id(cls) -> int | None:
+        """Channel the admin bot posts every alert into. Falls back to the admin DM."""
+        explicit = parse_chat_id(os.getenv("TELEGRAM_ALERTS_CHAT_ID"))
+        if explicit is not None:
+            return explicit
+        return cls.ADMIN_ID if isinstance(cls.ADMIN_ID, int) else None
+
+    @classmethod
+    def command_chat_id(cls) -> int | None:
+        """Chat where the admin bot accepts commands. Falls back to the admin DM."""
+        explicit = parse_chat_id(os.getenv("TELEGRAM_COMMAND_CHAT_ID"))
+        if explicit is not None:
+            return explicit
+        return cls.ADMIN_ID if isinstance(cls.ADMIN_ID, int) else None
+
+    @classmethod
+    def set_telegram_chat(cls, role: str, chat_id: int) -> str:
+        """
+        Update one chat id in memory, .env when that file exists, and the
+        runtime file that wins on the next process start.
+        """
+        role_key = str(role or "").strip().lower()
+        parsed = parse_chat_id(chat_id)
+        if parsed is None:
+            raise ValueError("Chat id must be a non-zero integer.")
+        if role_key == "signal":
+            keys = ("TELEGRAM_SIGNAL_CHAT_ID", "TELEGRAM_TARGET_CHAT_ID")
+            cls.TARGET_CHAT_ID = parsed
+        elif role_key == "alerts":
+            keys = ("TELEGRAM_ALERTS_CHAT_ID",)
+        elif role_key in ("commands", "command"):
+            keys = ("TELEGRAM_COMMAND_CHAT_ID",)
+        else:
+            raise ValueError(f"Unknown chat role '{role}'.")
+
+        for key in keys:
+            os.environ[key] = str(parsed)
+
+        env_written = False
+        env_path = dotenv_path()
+        if env_path.exists():
+            for key in keys:
+                update_env_var(key, str(parsed), env_path)
+            env_written = True
+
+        file_path = save_telegram_chats(
+            signal_chat_id=cls.signal_chat_id(),
+            alerts_chat_id=cls.alerts_chat_id(),
+            command_chat_id=cls.command_chat_id(),
+            db_path=os.getenv("DB_PATH") or cls.DB_PATH,
+        )
+        if env_written:
+            return f"Saved to {env_path.name} and {file_path.name}. Applies immediately and on restart."
+        return f"Saved to {file_path}. Applies immediately and on restart."
+
+
+load_telegram_chat_overrides(Config.DB_PATH)
+_signal_after_file = parse_chat_id(os.getenv("TELEGRAM_SIGNAL_CHAT_ID")) or parse_chat_id(
+    os.getenv("TELEGRAM_TARGET_CHAT_ID")
+)
+if _signal_after_file is not None:
+    Config.TARGET_CHAT_ID = _signal_after_file
 

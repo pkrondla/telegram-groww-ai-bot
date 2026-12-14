@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+from collections import deque
 import requests
 from src.core.config import Config
 from src.core.logger import logger
@@ -9,27 +10,45 @@ class Notifier:
     """
     Centralized notification service.
 
-    Sends admin alerts via:
-    - Telegram Bot API (preferred, bypasses silent folder)
-    - Telegram user session fallback (when no bot token)
+    Sends alerts to the alerts channel via:
+    - Telegram Bot API (the admin bot must be an administrator of that channel)
+    - Telegram user session fallback (when no bot token, or the Bot API call fails)
 
     All modules call Notifier instead of making raw HTTP/Telegram calls directly.
     """
 
     _CHANNEL_ECHO_MAX = 3500
+    _OUTGOING_LIMIT = 50
 
     def __init__(self, telegram_client=None):
         self._client = telegram_client  # Telethon client; injected after connection
+        self._outgoing: deque[str] = deque()
+        self._outgoing_set: set[str] = set()
 
     def set_client(self, client):
         self._client = client
+
+    def remember_outgoing(self, message: str) -> None:
+        """Remember text we posted so the signal listener can ignore our own alerts."""
+        body = str(message or "").strip()
+        if not body or body in self._outgoing_set:
+            return
+        self._outgoing.append(body)
+        self._outgoing_set.add(body)
+        while len(self._outgoing) > self._OUTGOING_LIMIT:
+            old = self._outgoing.popleft()
+            self._outgoing_set.discard(old)
+
+    def is_recent_outgoing(self, text: str) -> bool:
+        return str(text or "").strip() in self._outgoing_set
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
     async def send(self, message: str, *, parse_mode: str | None = None):
-        """Send a notification to the admin."""
+        """Send a notification to the alerts channel."""
+        self.remember_outgoing(message)
         if Config.BOT_TOKEN:
             await self._send_via_bot(message, parse_mode=parse_mode)
         else:
@@ -98,9 +117,14 @@ class Notifier:
     # ------------------------------------------------------------------
 
     async def _send_via_bot(self, message: str, *, parse_mode: str | None = "Markdown"):
+        chat_id = Config.alerts_chat_id()
+        if chat_id is None:
+            logger.warning("Notifier: No alerts chat id configured.")
+            await self._send_via_session(message)
+            return
         try:
             url = f"https://api.telegram.org/bot{Config.BOT_TOKEN}/sendMessage"
-            payload = {"chat_id": Config.ADMIN_ID, "text": message}
+            payload = {"chat_id": chat_id, "text": message}
             if parse_mode:
                 payload["parse_mode"] = str(parse_mode)
             resp = await asyncio.to_thread(
@@ -118,14 +142,16 @@ class Notifier:
                     plain_resp = await asyncio.to_thread(
                         requests.post,
                         url,
-                        data={"chat_id": Config.ADMIN_ID, "text": message},
+                        data={"chat_id": chat_id, "text": message},
                         timeout=10,
                     )
-                    if not plain_resp.ok:
-                        logger.warning(
-                            f"Notifier: Plain-text retry failed {plain_resp.status_code}: "
-                            f"{(plain_resp.text or '')[:200]}"
-                        )
+                    if plain_resp.ok:
+                        return
+                    logger.warning(
+                        f"Notifier: Plain-text retry failed {plain_resp.status_code}: "
+                        f"{(plain_resp.text or '')[:200]}"
+                    )
+                await self._send_via_session(message)
         except Exception as e:
             logger.error(f"Notifier: Bot API send failed: {e}")
             await self._send_via_session(message)
@@ -134,6 +160,13 @@ class Notifier:
         if self._client is None:
             logger.warning("Notifier: No Telegram client available for session send.")
             return
+        chat_id = Config.alerts_chat_id()
+        try:
+            if chat_id is not None:
+                await self._client.send_message(chat_id, message)
+                return
+        except Exception as e:
+            logger.error(f"Notifier: Session send to alerts chat {chat_id} failed: {e}")
         try:
             await self._client.send_message("me", message)
         except Exception as e:

@@ -20,8 +20,9 @@ class TelegramErrorAlertHandler(logging.Handler):
         self._last_fingerprint = ""
 
     def emit(self, record: logging.LogRecord):
-        # Requires bot token + admin id configured.
-        if not Config.BOT_TOKEN or not Config.ADMIN_ID:
+        # Requires bot token + alerts chat configured.
+        alerts_chat_id = Config.alerts_chat_id()
+        if not Config.BOT_TOKEN or not alerts_chat_id:
             return
         try:
             msg = self.format(record)
@@ -40,7 +41,7 @@ class TelegramErrorAlertHandler(logging.Handler):
             requests.post(
                 f"https://api.telegram.org/bot{Config.BOT_TOKEN}/sendMessage",
                 data={
-                    "chat_id": Config.ADMIN_ID,
+                    "chat_id": alerts_chat_id,
                     "text": text,
                 },
                 timeout=8,

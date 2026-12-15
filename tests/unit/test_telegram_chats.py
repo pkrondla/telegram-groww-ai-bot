@@ -205,5 +205,72 @@ class TestAdminCommands(unittest.TestCase):
         self.assertFalse(notifier.is_recent_outgoing("buy now"))
 
 
+class TestCommandReplyMirror(unittest.TestCase):
+    def setUp(self):
+        self._env = {
+            key: os.environ.get(key)
+            for key in (
+                "TELEGRAM_ALERTS_CHAT_ID",
+                "TELEGRAM_COMMAND_CHAT_ID",
+                "TELEGRAM_ADMIN_ID",
+                "TELEGRAM_BOT_TOKEN",
+            )
+        }
+        self._admin = Config.ADMIN_ID
+        os.environ["TELEGRAM_ADMIN_ID"] = str(ADMIN)
+        Config.ADMIN_ID = ADMIN
+        Config.BOT_TOKEN = "1:test"
+        os.environ["TELEGRAM_BOT_TOKEN"] = "1:test"
+
+    def tearDown(self):
+        for key, value in self._env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        Config.ADMIN_ID = self._admin
+        Config.BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+
+    def test_command_reply_mirrors_when_chats_differ(self):
+        os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(ALERTS)
+        os.environ["TELEGRAM_COMMAND_CHAT_ID"] = str(COMMANDS)
+        notifier = Notifier()
+        sent: list[int | None] = []
+
+        async def fake_deliver(chat_id, message, *, parse_mode=None):
+            sent.append(chat_id)
+
+        notifier._deliver = fake_deliver  # type: ignore[method-assign]
+
+        async def run():
+            with notifier.mirror_command_replies():
+                await notifier.send("STATUS ok")
+
+        import asyncio
+
+        asyncio.run(run())
+        self.assertEqual(sent, [ALERTS, COMMANDS])
+
+    def test_command_reply_does_not_duplicate_same_chat(self):
+        os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(ADMIN)
+        os.environ["TELEGRAM_COMMAND_CHAT_ID"] = str(ADMIN)
+        notifier = Notifier()
+        sent: list[int | None] = []
+
+        async def fake_deliver(chat_id, message, *, parse_mode=None):
+            sent.append(chat_id)
+
+        notifier._deliver = fake_deliver  # type: ignore[method-assign]
+
+        async def run():
+            with notifier.mirror_command_replies():
+                await notifier.send("STATUS ok")
+
+        import asyncio
+
+        asyncio.run(run())
+        self.assertEqual(sent, [ADMIN])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -713,7 +713,7 @@ class BotListener:
         lines.append("CHANNEL ALERTS <id>")
         lines.append("CHANNEL COMMANDS <id>")
         lines.append("Commands are accepted only from the admin user in the command chat.")
-        lines.append("Replies are posted to the alerts channel.")
+        lines.append("Command replies go to the alerts channel and the command chat.")
         if note:
             lines.append(note)
         return "\n".join(lines)
@@ -754,7 +754,8 @@ class BotListener:
         if not override:
             return False
         logger.info(f"[STAGE 1] Admin override command: {override}")
-        await self._handle_override(override)
+        with self.notifier.mirror_command_replies():
+            await self._handle_override(override)
         return True
 
     async def _handle_override(self, command: str):
@@ -1116,6 +1117,7 @@ class BotListener:
                 "- CHANNEL SIGNAL <id> — channel to read trade calls from\n"
                 "- CHANNEL ALERTS <id> — channel for every bot alert (admin bot must be an admin)\n"
                 "- CHANNEL COMMANDS <id> — chat where the admin bot accepts commands\n"
+                "- Command replies go to the alerts channel and the command chat\n"
                 "- Use the same id for SIGNAL and ALERTS to use one channel for both\n"
                 "- STATUS — bot state, dry-run, active/pending counts\n"
                 "- TRADES — list all active trades\n"

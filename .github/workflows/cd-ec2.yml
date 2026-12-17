@@ -75,12 +75,12 @@ jobs:
       # - TELEGRAM_PHONE
       # - TELEGRAM_BOT_TOKEN
       # - OPENAI_API_KEY
-      # - GROWW_ACCOUNTS_JSON
       #
       # GitHub Variables (non-secrets). Prefer Variables; a same-named Secret
       # is used only as a migration fallback, then the workflow `env:` default.
       # - WINRM_HOST: public IP or DNS for the Windows EC2 instance
       # - WINRM_USERNAME: Windows login user (for example, Administrator)
+      # - GROWW_ACCOUNTS_JSON: Groww account array (edit this to add accounts)
       # - TELEGRAM_TARGET_CHAT_ID
       # - TELEGRAM_SIGNAL_CHAT_ID (optional alias for the signal channel)
       # - TELEGRAM_ALERTS_CHAT_ID (optional; defaults to the admin private chat)
@@ -125,7 +125,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL || secrets.OPENAI_MODEL || env.OPENAI_MODEL }}
-          GROWW_ACCOUNTS_JSON: ${{ secrets.GROWW_ACCOUNTS_JSON }}
+          GROWW_ACCOUNTS_JSON: ${{ vars.GROWW_ACCOUNTS_JSON || secrets.GROWW_ACCOUNTS_JSON }}
           DRY_RUN: ${{ vars.DRY_RUN || secrets.DRY_RUN || env.DRY_RUN }}
           INDEX_ORDER_LOTS_COUNT: ${{ vars.INDEX_ORDER_LOTS_COUNT || secrets.INDEX_ORDER_LOTS_COUNT || env.INDEX_ORDER_LOTS_COUNT }}
           STOCK_ORDER_LOTS_COUNT: ${{ vars.STOCK_ORDER_LOTS_COUNT || secrets.STOCK_ORDER_LOTS_COUNT || env.STOCK_ORDER_LOTS_COUNT }}

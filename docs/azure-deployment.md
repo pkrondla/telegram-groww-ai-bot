@@ -222,11 +222,15 @@ The CD workflow needs these repository secrets:
 | `TELEGRAM_ADMIN_ID` | Telegram user id allowed to run admin commands |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot API token. Posts alerts and receives admin commands |
 | `OPENAI_API_KEY` | OpenAI API key |
-| `GROWW_ACCOUNTS_JSON` | Groww account configuration JSON (TOTP login, see below) |
 | `GHCR_USERNAME` | GitHub username or org that can read the GHCR package, needed for private packages |
 | `GHCR_TOKEN` | GitHub token with `read:packages`, needed for private packages |
 
 ### `GROWW_ACCOUNTS_JSON` format (TOTP login)
+
+Store this as the GitHub repository **variable** `GROWW_ACCOUNTS_JSON`
+(Settings → Secrets and variables → Actions → Variables). CD reads that variable
+first. A same-named secret is used only when the variable is empty, so an existing
+secret keeps the next deploy working until you copy it over and delete the secret.
 
 The bot logs in to Groww with the TOTP flow, so nothing needs approving on the Groww
 Cloud API Keys page each day. Generate the credentials with **Generate TOTP token** on
@@ -258,6 +262,7 @@ The CD workflow also supports these repository variables:
 | `AZURE_RESOURCE_GROUP` | `rg-<client>-<project>-<env>` | Optional resource group override |
 | `AZURE_CONTAINER_APP_NAME` | `ca-<client>-<project>-<env>` | Optional Container App name override |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model |
+| `GROWW_ACCOUNTS_JSON` | none | Groww account array. Required. See the TOTP format above. Azure still injects it as the `groww-accounts-json` container secret |
 | `DRY_RUN` | `True` | Trading safety toggle |
 | Bot runtime variables | `.env.example` defaults | Any non-secret variable listed in Environment Migration |
 | `LOG_LEVEL` | `INFO` | Application log level |

@@ -100,6 +100,86 @@ def persist_env_bool(key: str, value: bool, path: Path | None = None) -> bool:
     return False
 
 
+def _env_positive_int(key: str, default: int) -> int:
+    try:
+        value = int(os.getenv(key, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 1 else default
+
+
+def parse_fixed_lots(raw, *, cap: int) -> int | None:
+    """Whole number of lots in ``1..cap``. Rejects anything else."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float):
+        if not raw.is_integer():
+            return None
+        value = int(raw)
+    else:
+        text = str(raw).strip()
+        if not re.fullmatch(r"\d+", text):
+            return None
+        value = int(text)
+    if value < 1 or value > int(cap):
+        return None
+    return value
+
+
+def fixed_lots_path(db_path: str | None = None) -> Path:
+    """Runtime override file beside the SQLite database."""
+    raw = str(db_path if db_path is not None else (os.getenv("DB_PATH") or "trading_bot.db"))
+    return Path(raw).expanduser().parent / "fixed_lots.json"
+
+
+def load_fixed_lots_overrides(db_path: str | None = None) -> None:
+    """
+    Apply admin-command fixed lot counts over process env.
+
+    The file lives next to the database so a restart keeps SIZING LOTS changes.
+    Values outside 1..INDEX_MAX_LOTS / STOCK_MAX_LOTS are ignored.
+    """
+    path = fixed_lots_path(db_path)
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    index = parse_fixed_lots(
+        data.get("index_order_lots"),
+        cap=_env_positive_int("INDEX_MAX_LOTS", 999),
+    )
+    stock = parse_fixed_lots(
+        data.get("stock_order_lots"),
+        cap=_env_positive_int("STOCK_MAX_LOTS", 999),
+    )
+    if index is not None:
+        os.environ["INDEX_ORDER_LOTS_COUNT"] = str(index)
+    if stock is not None:
+        os.environ["STOCK_ORDER_LOTS_COUNT"] = str(stock)
+
+
+def save_fixed_lots(
+    *,
+    index_lots: int,
+    stock_lots: int,
+    db_path: str | None = None,
+) -> Path:
+    path = fixed_lots_path(db_path)
+    payload = {
+        "index_order_lots": int(index_lots),
+        "stock_order_lots": int(stock_lots),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def telegram_chats_path(db_path: str | None = None) -> Path:
     """Runtime override file beside the SQLite database."""
     raw = str(db_path if db_path is not None else (os.getenv("DB_PATH") or "trading_bot.db"))

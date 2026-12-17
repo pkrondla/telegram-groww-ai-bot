@@ -1,7 +1,16 @@
 import os
 import sys
 from dotenv import load_dotenv
-from src.core.env_file import load_telegram_chat_overrides, parse_chat_id, save_telegram_chats, update_env_var, dotenv_path
+from src.core.env_file import (
+    dotenv_path,
+    load_fixed_lots_overrides,
+    load_telegram_chat_overrides,
+    parse_chat_id,
+    parse_fixed_lots,
+    save_fixed_lots,
+    save_telegram_chats,
+    update_env_var,
+)
 from src.trading.execution.accounts import AccountConfig, parse_accounts_json
 
 # Load all environment variables from .env
@@ -310,7 +319,84 @@ class Config:
             return f"Saved to {env_path.name} and {file_path.name}. Applies immediately and on restart."
         return f"Saved to {file_path}. Applies immediately and on restart."
 
+    @classmethod
+    def set_fixed_lots(cls, *, index: int | None = None, stock: int | None = None) -> str:
+        """
+        Update fixed-mode lot counts in memory, .env when that file exists,
+        and the runtime file that wins on the next process start.
+        """
+        if index is None and stock is None:
+            raise ValueError("No fixed lot count to update.")
 
+        new_index = int(cls.INDEX_ORDER_LOTS_COUNT)
+        new_stock = int(cls.STOCK_ORDER_LOTS_COUNT)
+        errors: list[str] = []
+        if index is not None:
+            parsed = parse_fixed_lots(index, cap=int(cls.INDEX_MAX_LOTS))
+            if parsed is None:
+                errors.append(
+                    f"Index fixed lots must be a whole number from 1 to {int(cls.INDEX_MAX_LOTS)}."
+                )
+            else:
+                new_index = parsed
+        if stock is not None:
+            parsed = parse_fixed_lots(stock, cap=int(cls.STOCK_MAX_LOTS))
+            if parsed is None:
+                errors.append(
+                    f"Stock fixed lots must be a whole number from 1 to {int(cls.STOCK_MAX_LOTS)}."
+                )
+            else:
+                new_stock = parsed
+        if errors:
+            raise ValueError(" ".join(errors))
+
+        cls.INDEX_ORDER_LOTS_COUNT = new_index
+        cls.STOCK_ORDER_LOTS_COUNT = new_stock
+        os.environ["INDEX_ORDER_LOTS_COUNT"] = str(new_index)
+        os.environ["STOCK_ORDER_LOTS_COUNT"] = str(new_stock)
+
+        env_written = False
+        env_path = dotenv_path()
+        if env_path.exists():
+            update_env_var("INDEX_ORDER_LOTS_COUNT", str(new_index), env_path)
+            update_env_var("STOCK_ORDER_LOTS_COUNT", str(new_stock), env_path)
+            env_written = True
+
+        file_path = save_fixed_lots(
+            index_lots=new_index,
+            stock_lots=new_stock,
+            db_path=os.getenv("DB_PATH") or cls.DB_PATH,
+        )
+        where = (
+            f"Saved to {env_path.name} and {file_path.name}."
+            if env_written
+            else f"Saved to {file_path.name}."
+        )
+        return (
+            "Fixed lots\n"
+            f"Index: {new_index} (max {int(cls.INDEX_MAX_LOTS)})\n"
+            f"Stock: {new_stock} (max {int(cls.STOCK_MAX_LOTS)})\n\n"
+            f"{where} Applies immediately for new entries and on restart.\n"
+            "Open trades and queued orders keep their current quantity.\n"
+            "Fixed/risk mode is unchanged and still resets on restart."
+        )
+
+
+def _lots_count_from_env(key: str, current: int) -> int:
+    try:
+        value = int(os.getenv(key, str(current)))
+    except (TypeError, ValueError):
+        return max(1, int(current))
+    return value if value >= 1 else max(1, int(current))
+
+
+load_fixed_lots_overrides(Config.DB_PATH)
+Config.INDEX_ORDER_LOTS_COUNT = _lots_count_from_env(
+    "INDEX_ORDER_LOTS_COUNT", Config.INDEX_ORDER_LOTS_COUNT
+)
+Config.STOCK_ORDER_LOTS_COUNT = _lots_count_from_env(
+    "STOCK_ORDER_LOTS_COUNT", Config.STOCK_ORDER_LOTS_COUNT
+)
 load_telegram_chat_overrides(Config.DB_PATH)
 _signal_after_file = parse_chat_id(os.getenv("TELEGRAM_SIGNAL_CHAT_ID")) or parse_chat_id(
     os.getenv("TELEGRAM_TARGET_CHAT_ID")

@@ -529,12 +529,25 @@ class BotListener:
         # HELP accepts suffixes like "HELP SYMBOL", "HELP COMMANDS", etc.
         if t == "HELP" or t.startswith("HELP "):
             return "help"
-        # Position sizing mode controls (runtime):
-        # SIZING / SIZING MODE                            -> show current modes
-        # SIZING INDEX FIXED|RISK / SIZING STOCK ...      -> set per segment
-        # SIZING FIXED|RISK                               -> set both segments
+        # Position sizing controls:
+        # SIZING / SIZING MODE                            -> show modes and fixed lots
+        # SIZING INDEX FIXED|RISK / SIZING STOCK ...      -> set per segment (until restart)
+        # SIZING FIXED|RISK                               -> set both segments (until restart)
+        # SIZING INDEX|STOCK LOTS <n> / SIZING LOTS <n>   -> set fixed lots (saved)
         if t in ("SIZING", "SIZING MODE", "POSITION SIZING", "POSITION_SIZING_MODE"):
             return "sizing_status"
+        m = re.fullmatch(
+            r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)\s+(INDEX|STOCK)\s+LOTS\s+(\d+)",
+            t,
+        )
+        if m:
+            return f"sizing_lots:{m.group(1).lower()}:{int(m.group(2))}"
+        m = re.fullmatch(
+            r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)\s+LOTS\s+(\d+)",
+            t,
+        )
+        if m:
+            return f"sizing_lots:all:{int(m.group(1))}"
         m = re.fullmatch(
             r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)\s+(INDEX|STOCK)\s+(FIXED|RISK)",
             t,
@@ -675,6 +688,25 @@ class BotListener:
         for account_id, msg in sorted(results.items()):
             lines.append(f"[{account_id}] {msg}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _sizing_mode_note() -> str:
+        return "Applies immediately for new entries. Mode is not saved and resets on restart."
+
+    @staticmethod
+    def _sizing_status_text() -> str:
+        index_mode = str(Config.INDEX_POSITION_SIZING_MODE or "fixed").strip().lower()
+        stock_mode = str(Config.STOCK_POSITION_SIZING_MODE or "fixed").strip().lower()
+        return (
+            "Position Sizing\n"
+            f"Index: {index_mode}, fixed lots {int(Config.INDEX_ORDER_LOTS_COUNT)} "
+            f"(max {int(Config.INDEX_MAX_LOTS)})\n"
+            f"Stock: {stock_mode}, fixed lots {int(Config.STOCK_ORDER_LOTS_COUNT)} "
+            f"(max {int(Config.STOCK_MAX_LOTS)})\n\n"
+            "Use SIZING INDEX FIXED|RISK, SIZING STOCK FIXED|RISK, or SIZING FIXED|RISK (both).\n"
+            "Use SIZING INDEX LOTS <n>, SIZING STOCK LOTS <n>, or SIZING LOTS <n> (both).\n"
+            "Lot counts are saved. Fixed/risk mode applies until restart."
+        )
 
     @staticmethod
     def _fno_status_text(persist_note: str = "", extra: str = "") -> str:
@@ -852,40 +884,59 @@ class BotListener:
                 f"[STAGE 1] Admin investment updated for [{account_id}]: INR {amount:,.0f}"
             )
         elif command == "sizing_status":
-            index_mode = str(Config.INDEX_POSITION_SIZING_MODE or "fixed").strip().lower()
-            stock_mode = str(Config.STOCK_POSITION_SIZING_MODE or "fixed").strip().lower()
-            await self.notifier.send(
-                "Position Sizing Modes\n"
-                f"Index: {index_mode}\n"
-                f"Stock: {stock_mode}\n\n"
-                "Use SIZING INDEX FIXED|RISK, SIZING STOCK FIXED|RISK, or SIZING FIXED|RISK (both)."
-            )
+            await self.notifier.send(self._sizing_status_text())
         elif command == "sizing_all_fixed":
             Config.INDEX_POSITION_SIZING_MODE = "fixed"
             Config.STOCK_POSITION_SIZING_MODE = "fixed"
             await self.notifier.send(
                 "Position sizing set to fixed for index and stock.\n"
-                "Applies immediately for new entries."
+                + self._sizing_mode_note()
             )
         elif command == "sizing_all_risk":
             Config.INDEX_POSITION_SIZING_MODE = "risk"
             Config.STOCK_POSITION_SIZING_MODE = "risk"
             await self.notifier.send(
                 "Position sizing set to risk for index and stock.\n"
-                "Applies immediately for new entries."
+                + self._sizing_mode_note()
             )
         elif command == "sizing_index_fixed":
             Config.INDEX_POSITION_SIZING_MODE = "fixed"
-            await self.notifier.send("Index position sizing set to fixed.")
+            await self.notifier.send("Index position sizing set to fixed.\n" + self._sizing_mode_note())
         elif command == "sizing_index_risk":
             Config.INDEX_POSITION_SIZING_MODE = "risk"
-            await self.notifier.send("Index position sizing set to risk.")
+            await self.notifier.send("Index position sizing set to risk.\n" + self._sizing_mode_note())
         elif command == "sizing_stock_fixed":
             Config.STOCK_POSITION_SIZING_MODE = "fixed"
-            await self.notifier.send("Stock position sizing set to fixed.")
+            await self.notifier.send("Stock position sizing set to fixed.\n" + self._sizing_mode_note())
         elif command == "sizing_stock_risk":
             Config.STOCK_POSITION_SIZING_MODE = "risk"
-            await self.notifier.send("Stock position sizing set to risk.")
+            await self.notifier.send("Stock position sizing set to risk.\n" + self._sizing_mode_note())
+        elif command.startswith("sizing_lots:"):
+            parts = command.split(":")
+            if len(parts) != 3:
+                await self.notifier.send("Invalid lot count command.")
+                return
+            scope, raw_count = parts[1], parts[2]
+            try:
+                count = int(raw_count)
+            except ValueError:
+                await self.notifier.send("Invalid lot count.")
+                return
+            try:
+                if scope == "all":
+                    note = Config.set_fixed_lots(index=count, stock=count)
+                elif scope == "index":
+                    note = Config.set_fixed_lots(index=count)
+                elif scope == "stock":
+                    note = Config.set_fixed_lots(stock=count)
+                else:
+                    await self.notifier.send("Invalid lot count command.")
+                    return
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            await self.notifier.send(note)
+            logger.info(f"[STAGE 1] Fixed lots updated: {note.replace(chr(10), ' | ')}")
         elif command == "fno_status":
             await self.notifier.send(self._fno_status_text())
         elif command == "fno_index_on":
@@ -1138,10 +1189,13 @@ class BotListener:
                 "- INVESTMENT / CAPITAL — show per-account capital (account_capital_inr)\n"
                 "- INVESTMENT <AMOUNT> — set capital for all accounts (updates .env when present)\n"
                 "- INVESTMENT <ACCOUNT_ID> <AMOUNT> — set capital for one account\n"
-                "- SIZING — show current position sizing modes\n"
-                "- SIZING INDEX FIXED|RISK — set index sizing mode\n"
-                "- SIZING STOCK FIXED|RISK — set stock sizing mode\n"
-                "- SIZING FIXED|RISK — set both index and stock modes\n"
+                "- SIZING — show sizing modes and fixed lot counts\n"
+                "- SIZING INDEX FIXED|RISK — set index sizing mode (until restart)\n"
+                "- SIZING STOCK FIXED|RISK — set stock sizing mode (until restart)\n"
+                "- SIZING FIXED|RISK — set both modes (until restart)\n"
+                "- SIZING INDEX LOTS <n> — set index fixed lots (1 to index max)\n"
+                "- SIZING STOCK LOTS <n> — set stock fixed lots (1 to stock max)\n"
+                "- SIZING LOTS <n> — set both fixed lot counts\n"
                 "- FNO — show index/stock F&O entry gates\n"
                 "- FNO INDEX ON|OFF — allow or skip new index F&O entries\n"
                 "- FNO STOCK ON|OFF — allow or skip new stock F&O entries\n"

@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 from src.core.config import Config
+from src.trading.execution.book_key import book_key, broker_symbol, channel_id_of, is_book_key
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +157,23 @@ _MIGRATIONS = [
     );
     INSERT OR IGNORE INTO schema_version VALUES (3);
     """,
+    # v4 — one active row per account, signal channel, and broker symbol.
+    """
+    CREATE TABLE IF NOT EXISTS active_trades_v3 (
+        account_id TEXT NOT NULL,
+        channel_id INTEGER NOT NULL DEFAULT 0,
+        symbol     TEXT NOT NULL,
+        data       TEXT NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (account_id, channel_id, symbol)
+    );
+    INSERT OR REPLACE INTO active_trades_v3(account_id, channel_id, symbol, data, updated_at)
+    SELECT account_id, 0, symbol, data, updated_at FROM active_trades;
+    DROP TABLE active_trades;
+    ALTER TABLE active_trades_v3 RENAME TO active_trades;
+    CREATE INDEX IF NOT EXISTS idx_active_account ON active_trades(account_id);
+    INSERT OR IGNORE INTO schema_version VALUES (4);
+    """,
 ]
 
 
@@ -185,6 +203,7 @@ class Database:
         self._apply_migrations()
         if is_new:
             self._migrate_from_json()
+        self._assign_legacy_signal_channel()
 
     def _cleanup_stale_journal_files(self) -> None:
         """Remove SQLite journal/WAL files left by a previous container instance.
@@ -347,9 +366,12 @@ class Database:
         now = time.time()
         with self._lock:
             for symbol, rec in data.items():
+                payload = rec if isinstance(rec, dict) else {"smart_order_id": str(rec or "")}
+                channel_id = int(payload.get("signal_channel_id") or 0)
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO active_trades(symbol, data, updated_at) VALUES (?,?,?)",
-                    (str(symbol), json.dumps(rec), now),
+                    """INSERT OR REPLACE INTO active_trades(account_id, channel_id, symbol, data, updated_at)
+                       VALUES (?,?,?,?,?)""",
+                    ("UNASSIGNED", channel_id, broker_symbol(symbol), json.dumps(payload), now),
                 )
             self._conn.commit()
 
@@ -377,38 +399,115 @@ class Database:
     # Active trades
     # ------------------------------------------------------------------
 
+    def _assign_legacy_signal_channel(self) -> None:
+        """Move channel 0 rows onto the first configured signal channel."""
+        channels = Config.signal_channels()
+        if not channels:
+            return
+        channel_id = int(channels[0].chat_id)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account_id, symbol, data, updated_at FROM active_trades WHERE channel_id=0"
+            ).fetchall()
+            if not rows:
+                return
+            for account_id, symbol, raw, updated_at in rows:
+                try:
+                    payload = json.loads(raw)
+                except (TypeError, json.JSONDecodeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                payload["signal_channel_id"] = channel_id
+                payload["trading_symbol"] = broker_symbol(symbol)
+                self._conn.execute(
+                    "DELETE FROM active_trades WHERE account_id=? AND channel_id=0 AND symbol=?",
+                    (str(account_id), str(symbol)),
+                )
+                self._conn.execute(
+                    """INSERT OR REPLACE INTO active_trades(account_id, channel_id, symbol, data, updated_at)
+                       VALUES (?,?,?,?,?)""",
+                    (str(account_id), channel_id, broker_symbol(symbol), json.dumps(payload), updated_at),
+                )
+            self._conn.commit()
+            logger.info(
+                "Assigned %d legacy active trade(s) to signal channel %s.",
+                len(rows),
+                channel_id,
+            )
+
+    @staticmethod
+    def _active_identity(symbol: str, data: dict, channel_id: int | None = None) -> tuple[int, str, dict]:
+        payload = dict(data) if isinstance(data, dict) else {"smart_order_id": str(data or "")}
+        if channel_id is None:
+            if is_book_key(symbol):
+                channel_id = channel_id_of(symbol)
+            else:
+                try:
+                    channel_id = int(payload.get("signal_channel_id") or 0)
+                except (TypeError, ValueError):
+                    channel_id = 0
+        broker = broker_symbol(symbol)
+        payload["signal_channel_id"] = int(channel_id)
+        payload["trading_symbol"] = broker
+        return int(channel_id), broker, payload
+
     def get_active_trades(self, account_id: str) -> dict:
         rows = self._conn.execute(
-            "SELECT symbol, data FROM active_trades WHERE account_id=?",
+            "SELECT channel_id, symbol, data FROM active_trades WHERE account_id=?",
             (str(account_id),),
         ).fetchall()
-        return {r[0]: json.loads(r[1]) for r in rows}
+        out = {}
+        for channel_id, symbol, raw in rows:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            if isinstance(payload, dict):
+                payload.setdefault("signal_channel_id", int(channel_id or 0))
+                payload.setdefault("trading_symbol", broker_symbol(symbol))
+            out[book_key(int(channel_id or 0), symbol)] = payload
+        return out
 
-    def upsert_active_trade(self, symbol: str, data: dict, account_id: str) -> None:
+    def upsert_active_trade(
+        self,
+        symbol: str,
+        data: dict,
+        account_id: str,
+        channel_id: int | None = None,
+    ) -> None:
+        channel, broker, payload = self._active_identity(symbol, data, channel_id)
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO active_trades(account_id, symbol, data, updated_at) VALUES (?,?,?,?)",
-                (str(account_id), symbol, json.dumps(data), time.time()),
+                """INSERT OR REPLACE INTO active_trades(account_id, channel_id, symbol, data, updated_at)
+                   VALUES (?,?,?,?,?)""",
+                (str(account_id), channel, broker, json.dumps(payload), time.time()),
             )
             self._conn.commit()
 
-    def delete_active_trade(self, symbol: str, account_id: str) -> None:
+    def delete_active_trade(self, symbol: str, account_id: str, channel_id: int | None = None) -> None:
+        channel, broker, _payload = self._active_identity(symbol, {}, channel_id)
         with self._lock:
             self._conn.execute(
-                "DELETE FROM active_trades WHERE account_id=? AND symbol=?",
-                (str(account_id), symbol),
+                "DELETE FROM active_trades WHERE account_id=? AND channel_id=? AND symbol=?",
+                (str(account_id), channel, broker),
             )
             self._conn.commit()
 
     def replace_all_active_trades(self, trades: dict, account_id: str) -> None:
-        """Atomically replace the entire active-trades table."""
+        """Atomically replace one account's active-trade rows."""
         with self._lock:
             self._conn.execute("DELETE FROM active_trades WHERE account_id=?", (str(account_id),))
             now = time.time()
             for symbol, data in trades.items():
+                channel, broker, payload = self._active_identity(
+                    str(symbol),
+                    data if isinstance(data, dict) else {"smart_order_id": str(data or "")},
+                )
                 self._conn.execute(
-                    "INSERT INTO active_trades(account_id, symbol, data, updated_at) VALUES (?,?,?,?)",
-                    (str(account_id), str(symbol), json.dumps(data), now),
+                    """INSERT INTO active_trades(account_id, channel_id, symbol, data, updated_at)
+                       VALUES (?,?,?,?,?)""",
+                    (str(account_id), channel, broker, json.dumps(payload), now),
                 )
             self._conn.commit()
 

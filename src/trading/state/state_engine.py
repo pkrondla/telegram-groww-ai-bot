@@ -1,8 +1,10 @@
 from __future__ import annotations
+import contextlib
 from src.core.models import TradeSignal
 from src.core.logger import logger
 from src.core.config import Config
 from src.core.metrics import metrics
+from src.trading.execution.book_key import broker_symbol, channel_id_of, is_book_key
 from src.trading.state.trade_fsm import TradeState, can_transition, state_from_record
 
 
@@ -65,8 +67,12 @@ class StateEngine:
         Returns a result message string, or None if signal was suppressed.
         """
         metrics.increment("signals_received")
-        logger.info(f"[STAGE 3][{self._account_id}] StateEngine.process: action={signal.action} symbol={signal.trading_symbol} "
-                    f"bot_status={self.status}")
+        self._bind_channel(int(getattr(signal, "signal_channel_id", 0) or 0))
+        logger.info(
+            f"[STAGE 3][{self._account_id}] StateEngine.process: action={signal.action} "
+            f"symbol={signal.trading_symbol} channel={getattr(signal, 'signal_channel_id', 0)} "
+            f"bot_status={self.status}"
+        )
 
         if self._killed:
             logger.info("[STAGE 3] Signal suppressed — bot is KILLED.")
@@ -85,7 +91,7 @@ class StateEngine:
             return self._handle_management(signal)
 
         if action == "RESTORE_ALL":
-            return self._handle_restore_all()
+            return self._handle_restore_all(int(getattr(signal, "signal_channel_id", 0) or 0))
 
         if action == "RECONCILE":
             return self._handle_reconcile_only(signal)
@@ -115,16 +121,24 @@ class StateEngine:
             logger.warning("[STAGE 3] BUY/SELL signal has no trading symbol.")
             return "❌ Signal missing trading symbol."
 
-        active = self._trader._load_active_trades()
-        logger.info(f"[STAGE 3] Active book has {len(active)} position(s): {list(active.keys())}")
+        channel_id = int(getattr(signal, "signal_channel_id", 0) or 0)
+        logger.info(
+            f"[STAGE 3] Active book channel={channel_id} symbol={symbol}"
+        )
 
-        if symbol in active:
-            logger.info(f"[STAGE 3] DUPLICATE: {symbol} already in active book — skipping.")
-            return f"⚠️ DUPLICATE: {symbol} already has an open position. Signal ignored."
+        with self._slice_lock(channel_id, symbol):
+            if self._has_open_slice(channel_id, symbol):
+                logger.info(
+                    f"[STAGE 3] DUPLICATE: {symbol} already open on channel {channel_id} — skipping."
+                )
+                return (
+                    f"⚠️ DUPLICATE: {symbol} already has an open position on channel {channel_id}. "
+                    "Signal ignored."
+                )
 
-        logger.info(f"[STAGE 3] Forwarding {signal.action} {symbol} to executor.")
-        metrics.increment("trades_entered")
-        return self._trader.execute_trade(signal.to_legacy_dict())
+            logger.info(f"[STAGE 3] Forwarding {signal.action} {symbol} to executor.")
+            metrics.increment("trades_entered")
+            return self._trader.execute_trade(signal.to_legacy_dict())
 
     # ------------------------------------------------------------------
     # Entry range extension
@@ -173,11 +187,12 @@ class StateEngine:
             return blocked
 
         # 2. Symbol is in the pending queue — update the range ceiling.
+        channel_id = int(getattr(signal, "signal_channel_id", 0) or 0)
         pending = self._trader._load_pending()
         updated = False
         for item in pending:
             item_symbol = item.get("trading_symbol", "")
-            if item_symbol != symbol:
+            if item_symbol != symbol or not self._pending_item_in_channel(item, channel_id):
                 continue
             td = item.get("trade_data") or {}
             old_max = (td.get("entry_range") or [0, 0])[1] if td.get("entry_range") else td.get("buy_range_max", 0)
@@ -269,10 +284,11 @@ class StateEngine:
             return self._trader.execute_trade(legacy)
 
         # 2. Symbol in pending queue — update stored target for when entry fills.
+        channel_id = int(getattr(signal, "signal_channel_id", 0) or 0)
         pending = self._trader._load_pending()
         updated = False
         for item in pending:
-            if item.get("trading_symbol", "") != symbol:
+            if item.get("trading_symbol", "") != symbol or not self._pending_item_in_channel(item, channel_id):
                 continue
             td = item.get("trade_data") or {}
             old_tgt = td.get("target", 0)
@@ -398,9 +414,13 @@ class StateEngine:
         logger.info(f"[STAGE 3] Forwarding {signal.action} {resolved} to executor.")
         return self._trader.execute_trade(legacy)
 
-    def _handle_restore_all(self) -> str | None:
+    def _handle_restore_all(self, channel_id: int = 0) -> str | None:
         active = self._trader._load_active_trades()
-        symbols = [str(s) for s in active.keys() if str(s)]
+        symbols = []
+        for key in active:
+            if channel_id and is_book_key(key) and channel_id_of(key) != int(channel_id):
+                continue
+            symbols.append(str(key))
         if not symbols:
             logger.info("[STAGE 3] RESTORE_ALL requested but active book is empty.")
             return "ℹ️ RESTORE_ALL: no active trades to re-arm."
@@ -458,6 +478,7 @@ class StateEngine:
                     entry_range=leg.entry_range,
                     stop_loss=leg.stop_loss,
                     target=leg.target,
+                    signal_channel_id=int(getattr(signal, "signal_channel_id", 0) or 0),
                 )
                 msg = self._handle_management(leg_signal)
                 if msg:
@@ -472,23 +493,61 @@ class StateEngine:
         logger.info(f"[STAGE 3] Forwarding SPREAD entry ({len(signal.legs)} legs): {leg_summary}")
         return self._trader.execute_trade(signal.to_legacy_dict())
 
+    def _bind_channel(self, channel_id: int) -> None:
+        bind = getattr(self._trader, "bind_signal_channel", None)
+        if callable(bind):
+            bind(int(channel_id or 0))
+
+    def _current_channel(self) -> int:
+        current = getattr(self._trader, "current_signal_channel", None)
+        if not callable(current):
+            return 0
+        try:
+            return int(current() or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _slice_lock(self, channel_id: int, symbol: str):
+        locker = getattr(self._trader, "slice_lock", None)
+        if callable(locker):
+            return locker(int(channel_id or 0), symbol)
+        return contextlib.nullcontext()
+
+    def _has_open_slice(self, channel_id: int, symbol: str) -> bool:
+        has = getattr(self._trader, "has_open_slice", None)
+        if callable(has):
+            return bool(has(int(channel_id or 0), symbol))
+        return symbol in (self._trader._load_active_trades() or {})
+
     def _resolve_active_symbol(self, symbol: str) -> str | None:
         return self._trader.resolve_active_symbol(symbol)
 
     @staticmethod
-    def unique_filled_active_symbol(active: dict | None) -> str | None:
-        """Return the sole filled active-book symbol, else None."""
+    def unique_filled_active_symbol(active: dict | None, channel_id: int = 0) -> str | None:
+        """Return the sole filled symbol on this channel, else None."""
         filled: list[str] = []
         for sym, rec in (active or {}).items():
             name = str(sym or "").strip()
             if not name:
                 continue
+            if channel_id and is_book_key(name) and channel_id_of(name) != int(channel_id):
+                continue
             st = state_from_record(rec if isinstance(rec, dict) else {})
             if st in (TradeState.ACTIVE, TradeState.EXITING):
-                filled.append(name)
+                filled.append(broker_symbol(name) if is_book_key(name) else name)
         if len(filled) == 1:
             return filled[0]
         return None
+
+    @staticmethod
+    def _pending_item_in_channel(item: dict, channel_id: int) -> bool:
+        try:
+            item_channel = int((item or {}).get("signal_channel_id") or 0)
+        except (TypeError, ValueError):
+            item_channel = 0
+        if not channel_id or not item_channel:
+            return True
+        return item_channel == int(channel_id)
 
     def _resolve_management_symbol(self, symbol: str) -> str | None:
         resolved = self._resolve_active_symbol(symbol)
@@ -499,7 +558,7 @@ class StateEngine:
         if str(symbol or "").strip():
             return None
         active = self._trader._load_active_trades()
-        unique = self.unique_filled_active_symbol(active)
+        unique = self.unique_filled_active_symbol(active, self._current_channel())
         if unique:
             logger.info(
                 f"[STAGE 3] Unique active-book bind: '{symbol or '(empty)'}' → '{unique}'"

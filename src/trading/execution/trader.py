@@ -13,6 +13,7 @@ import pytz
 from src.core.config import Config
 from src.core.metrics import metrics
 from src.persistence.db import db
+from src.trading.execution.book_key import book_key, broker_symbol, channel_id_of, is_book_key
 from src.core.logger import logger
 from src.trading.state.trade_fsm import TradeState, record_has_fill_evidence
 from src.trading.reference.option_symbols import (
@@ -84,6 +85,10 @@ class Trader:
         self._instrument_cache = None  # lazy-loaded dict[(exchange,trading_symbol)] -> row dict
         self._instrument_cache_lock = threading.Lock()
         self._file_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._slice_locks_guard = threading.Lock()
+        self._slice_locks: dict[str, threading.Lock] = {}
+        self._signal_channel = threading.local()
         self.place_entry_orders = not dry_run
         self._access_token = None
 
@@ -424,7 +429,7 @@ class Trader:
                 product = self._record_product(rec)
                 owned = self._owned_remaining_qty(rec)
                 if product == self.DEFAULT_PRODUCT:
-                    pos = positions_map.get(symbol)
+                    pos = positions_map.get(broker_symbol(symbol))
                     broker_qty = self._position_quantity(pos) if pos else 0
                 else:
                     _, broker_qty = self._get_open_position_for_symbol(symbol, product=product)
@@ -437,7 +442,7 @@ class Trader:
                         f"(owned={owned}, broker_{product}={broker_qty}). Removing from bot memory."
                     )
 
-            self._save_all_trades(updated_trades)
+            self._commit_reconciled_book(local_trades, updated_trades)
             logger.info("Trade reconciliation complete.")
         except Exception as e:
             logger.error(f"Reconciliation Error: {str(e)}")
@@ -778,7 +783,7 @@ class Trader:
             logger.debug(f"[RECONCILE] Could not fetch positions for exit-fill inference {symbol}: {e}")
             return None
 
-        rows = [p for p in positions if str(p.get("trading_symbol") or "") == str(symbol)]
+        rows = [p for p in positions if str(p.get("trading_symbol") or "") == broker_symbol(symbol)]
         if not rows:
             return None
 
@@ -883,6 +888,7 @@ class Trader:
         persistence hiccup.  The DB-side ``UNIQUE(parent_trade_id, account_id,
         target_index)`` plus ``INSERT OR IGNORE`` make repeated writes safe.
         """
+        symbol = broker_symbol(symbol)
         try:
             rec = self._normalize_active_trade_record(active_rec or {})
             parent_trade_id = str(rec.get("parent_trade_id") or "").strip()
@@ -964,6 +970,7 @@ class Trader:
         legs that exited at different prices are already accounted for as
         their own rows in ``leg_exits`` via the stage-progression hook.
         """
+        symbol = broker_symbol(symbol)
         rec = self._normalize_active_trade_record(active_rec or {})
         side = str(rec.get("entry_side") or "BUY").upper()
         entry_price = self._num_or(rec.get("entry_avg_price"), 0.0)
@@ -1224,7 +1231,7 @@ class Trader:
             # Direct fallback: if no exit fill was inferred but broker provides
             # realized PnL for this symbol, infer exit price from entry+PnL.
             if exit_price <= 0 or exit_qty <= 0:
-                m = broker_metrics_by_symbol.get(symbol.upper())
+                m = broker_metrics_by_symbol.get(broker_symbol(symbol).upper())
                 realized = None if not isinstance(m, dict) else m.get("realized_pnl")
                 side = str(row.get("side") or rec.get("entry_side") or "BUY").upper()
                 entry_price = float(self._num_or(row.get("entry_price"), self._num_or(rec.get("entry_avg_price"), 0.0)))
@@ -1728,8 +1735,16 @@ class Trader:
             if sym:
                 broker_by_sym[sym] = metrics
 
+        local_open_qty: dict[str, int] = {}
+        for key, raw in local_active.items():
+            sym = broker_symbol(key)
+            if not sym:
+                continue
+            rec = self._normalize_active_trade_record(raw)
+            local_open_qty[sym] = local_open_qty.get(sym, 0) + self._owned_remaining_qty(rec)
+
         all_symbols = sorted(
-            set(local_active.keys())
+            set(local_open_qty)
             | set(local_by_sym.keys())
             | set(broker_by_sym.keys())
         )
@@ -1750,9 +1765,8 @@ class Trader:
         detail_lines: list[str] = []
 
         for sym in all_symbols:
-            rec = self._normalize_active_trade_record(local_active.get(sym) or {})
-            local_open = sym in local_active
-            local_qty = self._owned_remaining_qty(rec) if local_open else 0
+            local_open = sym in local_open_qty
+            local_qty = local_open_qty.get(sym, 0) if local_open else 0
             loc = local_by_sym.get(sym, {"settled_inr": 0.0, "pending": 0, "legs": 0})
             bm = broker_by_sym.get(sym, {})
             broker_net = int(bm.get("net_qty") or 0)
@@ -2050,6 +2064,7 @@ class Trader:
         self, symbol: str, product: str | None = None
     ) -> tuple[dict | None, int]:
         """Return (position_dict, qty) for symbol+product from broker live positions."""
+        symbol = broker_symbol(symbol)
         want = str(product or self.DEFAULT_PRODUCT).upper().strip() or self.DEFAULT_PRODUCT
         try:
             pmap = self._active_positions_map(product=want)
@@ -2107,10 +2122,10 @@ class Trader:
         if complete_before:
             # Protection already has both SL and target legs on broker. No re-arm needed.
             trades = self._load_active_trades()
-            nrec = self._normalize_active_trade_record(trades.get(symbol))
+            key = self._lookup_key(symbol, trades) or symbol
+            nrec = self._normalize_active_trade_record(trades.get(key))
             nrec["protection_armed_date"] = today
-            trades[symbol] = nrec
-            self._save_all_trades(trades)
+            self._persist_active_trade_record(key, nrec)
             logger.info(f"[REARM] Skip {symbol}: broker OCO already complete (SL + target present).")
             return False, None
 
@@ -2192,10 +2207,10 @@ class Trader:
                 )
                 if complete_after_repair:
                     trades = self._load_active_trades()
-                    nrec = self._normalize_active_trade_record(trades.get(symbol))
+                    key = self._lookup_key(symbol, trades) or symbol
+                    nrec = self._normalize_active_trade_record(trades.get(key))
                     nrec["protection_armed_date"] = today
-                    trades[symbol] = nrec
-                    self._save_all_trades(trades)
+                    self._persist_active_trade_record(key, nrec)
                     logger.info(
                         f"[REARM] {symbol}: repaired incomplete OCO in-place via modify "
                         f"(legs_repaired={repaired}); skipped cancel/re-create."
@@ -2252,7 +2267,7 @@ class Trader:
                     smart_order_type=self.client.SMART_ORDER_TYPE_OCO,
                     reference_id=ref,
                     segment=segment,
-                    trading_symbol=symbol,
+                    trading_symbol=broker_symbol(symbol),
                     quantity=leg_qty,
                     net_position_quantity=leg_qty,
                     transaction_type="SELL",
@@ -2400,14 +2415,14 @@ class Trader:
             sl_true=float(raw_true_sl),
         )
         trades = self._load_active_trades()
-        nrec = self._normalize_active_trade_record(trades.get(symbol))
+        key = self._lookup_key(symbol, trades) or symbol
+        nrec = self._normalize_active_trade_record(trades.get(key))
         all_legs_complete = all(
             str(leg.get("status") or "").upper() == "ACTIVE"
             for leg in created_legs
         )
         nrec["protection_armed_date"] = today if all_legs_complete else ""
-        trades[symbol] = nrec
-        self._save_all_trades(trades)
+        self._persist_active_trade_record(key, nrec)
         logger.info(
             f"[REARM] OCO re-armed for {symbol} with smart_order_id={new_id} "
             f"(all_legs_complete={all_legs_complete})."
@@ -2825,9 +2840,10 @@ class Trader:
             return rec_norm
 
         trades = self._load_active_trades()
-        if symbol not in trades:
+        key = self._lookup_key(symbol, trades)
+        if key is None:
             return rec_norm
-        live = self._normalize_active_trade_record(trades.get(symbol))
+        live = self._normalize_active_trade_record(trades.get(key))
         live["oco_legs"] = merged_legs
         # Keep persistent logical-leg plan as source-of-truth and refresh broker mapping.
         plan_legs = self._sorted_protection_plan_legs(live)
@@ -2878,9 +2894,8 @@ class Trader:
             live["smart_order_id"] = active_ids[0]
         elif merged_legs:
             live["smart_order_id"] = str(merged_legs[0].get("smart_order_id") or live.get("smart_order_id") or "")
-        trades[symbol] = live
-        self._save_all_trades(trades)
-        logger.info(f"[REARM] Synced broker OCO snapshot for {symbol}: legs={len(synced_legs)}.")
+        self._persist_active_trade_record(key, live)
+        logger.info(f"[REARM] Synced broker OCO snapshot for {broker_symbol(key)}: legs={len(synced_legs)}.")
         return live
 
     def _has_complete_oco_protection(
@@ -3224,12 +3239,12 @@ class Trader:
             return True, f"shadow_only(expected={expected}, reason={reason})"
         # Keep state explicit for alerts/observability.
         trades = self._load_active_trades()
-        if symbol in trades:
-            live = self._normalize_active_trade_record(trades.get(symbol))
+        key = self._lookup_key(symbol, trades)
+        if key is not None:
+            live = self._normalize_active_trade_record(trades.get(key))
             live["protection_integrity"] = "DEGRADED"
             live["protection_materialized_at"] = self._now_ist_iso()
-            trades[symbol] = live
-            self._save_all_trades(trades)
+            self._persist_active_trade_record(key, live)
         return False, f"{source}: expected={expected}, reason={reason}"
 
     def _run_scheduled_rearm_for_symbols(
@@ -3246,7 +3261,7 @@ class Trader:
                 rec_norm = self._normalize_active_trade_record(rec)
                 product = self._record_product(rec_norm)
                 if product == self.DEFAULT_PRODUCT:
-                    pos = positions_map.get(symbol)
+                    pos = positions_map.get(broker_symbol(symbol))
                     broker_qty = self._position_quantity(pos) if pos else 0
                 else:
                     pos, broker_qty = self._get_open_position_for_symbol(symbol, product=product)
@@ -3287,6 +3302,53 @@ class Trader:
                 if line:
                     stats["alerts"].append(line)
 
+    def _journal_reconciled_close(
+        self,
+        symbol: str,
+        nrec: dict,
+        owned: int,
+        broker_qty: int,
+        product: str,
+        stats: dict,
+        inferred: dict | None = None,
+    ) -> None:
+        stats["removed"] = int(stats.get("removed") or 0) + 1
+        try:
+            inferred = inferred or self._reconcile_exit_fill_from_positions(symbol=symbol, active_rec=nrec) or {}
+            has_fill = (
+                float(self._num_or(inferred.get("exit_price"), 0.0)) > 0
+                and int(abs(self._num_or(inferred.get("exit_qty"), 0))) > 0
+            )
+            fallback_exit = float(inferred.get("exit_price")) if has_fill else 0.0
+            fallback_qty = (
+                int(abs(self._num_or(inferred.get("exit_qty"), 0)))
+                if has_fill
+                else int(owned or self._num_or(nrec.get("entry_qty"), 0))
+            )
+            close_reason = (
+                "RECONCILE_OCO_FILL"
+                if inferred.get("source") == "oco_legs"
+                else "RECONCILE_BROKER_FILL"
+                if inferred.get("source") == "broker_positions"
+                else "RECONCILE_FLAT"
+            )
+            self._record_completed_trade(
+                symbol=symbol,
+                active_rec=nrec,
+                close_reason=close_reason,
+                exit_price=fallback_exit,
+                exit_qty=fallback_qty,
+                close_order_id=str(inferred.get("order_id") or ""),
+                exit_pending=not has_fill,
+                exit_fill_source=str(inferred.get("source") or ("pending" if not has_fill else "")),
+            )
+        except Exception as e:
+            logger.warning(f"[RECONCILE] Could not journal closed trade for {symbol}: {e}")
+        logger.info(
+            f"[RECONCILE] Removing stale local trade {symbol} "
+            f"(owned={owned}, broker_{product}={broker_qty})."
+        )
+
     def maintain_active_trades(self, *, include_rearm: bool = True) -> dict:
         """
         Position/book maintenance (split concerns):
@@ -3321,66 +3383,83 @@ class Trader:
         positions_map = self._active_positions_map(product=self.DEFAULT_PRODUCT)
         stats["active"] = len(positions_map)
 
-        # Reconcile: keep only trades with owned remaining AND our product open on broker.
+        # One broker net can back several channel slices. A single slice still
+        # shrinks to that net. Multiple slices close only from their own orders.
         updated = {}
+        groups: dict[str, list[tuple[str, object]]] = {}
         for symbol, raw in local.items():
-            nrec = self._normalize_active_trade_record(raw)
-            product = self._record_product(nrec)
-            owned = self._owned_remaining_qty(nrec)
-            if product == self.DEFAULT_PRODUCT:
-                pos = positions_map.get(symbol)
-                broker_qty = self._position_quantity(pos) if pos else 0
-            else:
-                pos, broker_qty = self._get_open_position_for_symbol(symbol, product=product)
-            if owned > 0 and broker_qty != 0:
-                nrec, shrunk = self._align_remaining_to_nrml_broker(nrec, broker_qty)
-                updated[symbol] = nrec
-                if shrunk:
-                    logger.info(
-                        f"[RECONCILE] {symbol}: shrunk remaining_qty to broker {product}={broker_qty}."
-                    )
+            groups.setdefault(broker_symbol(symbol), []).append((symbol, raw))
+
+        for broker_sym, slices in groups.items():
+            if len(slices) == 1:
+                symbol, raw = slices[0]
+                nrec = self._normalize_active_trade_record(raw)
+                product = self._record_product(nrec)
+                owned = self._owned_remaining_qty(nrec)
+                if product == self.DEFAULT_PRODUCT:
+                    pos = positions_map.get(broker_sym)
+                    broker_qty = self._position_quantity(pos) if pos else 0
+                else:
+                    pos, broker_qty = self._get_open_position_for_symbol(broker_sym, product=product)
+                if owned > 0 and broker_qty != 0:
+                    nrec, shrunk = self._align_remaining_to_nrml_broker(nrec, broker_qty)
+                    updated[symbol] = nrec
+                    if shrunk:
+                        logger.info(
+                            f"[RECONCILE] {symbol}: shrunk remaining_qty to broker {product}={broker_qty}."
+                        )
+                    continue
+                self._journal_reconciled_close(
+                    symbol, nrec, owned, broker_qty, product, stats
+                )
                 continue
-            stats["removed"] += 1
-            try:
-                inferred = self._reconcile_exit_fill_from_positions(symbol=symbol, active_rec=nrec) or {}
-                has_fill = (
-                    float(self._num_or(inferred.get("exit_price"), 0.0)) > 0
-                    and int(abs(self._num_or(inferred.get("exit_qty"), 0))) > 0
+
+            sample = self._normalize_active_trade_record(slices[0][1])
+            product = self._record_product(sample)
+            if product == self.DEFAULT_PRODUCT:
+                pos = positions_map.get(broker_sym)
+                broker_qty = abs(int(self._position_quantity(pos) if pos else 0))
+            else:
+                _pos, broker_qty = self._get_open_position_for_symbol(broker_sym, product=product)
+                broker_qty = abs(int(broker_qty or 0))
+            open_slices: list[tuple[str, dict, int]] = []
+            for symbol, raw in slices:
+                nrec = self._normalize_active_trade_record(raw)
+                owned = self._owned_remaining_qty(nrec)
+                if owned <= 0 or broker_qty == 0:
+                    self._journal_reconciled_close(
+                        symbol, nrec, owned, broker_qty, product, stats
+                    )
+                    continue
+                inferred = {}
+                try:
+                    inferred = self._infer_exit_fill_from_oco_legs(symbol=broker_sym, active_rec=nrec) or {}
+                except Exception as e:
+                    logger.warning(f"[RECONCILE] OCO fill check failed for {symbol}: {e}")
+                filled_qty = int(abs(self._num_or(inferred.get("exit_qty"), 0)))
+                if filled_qty >= owned and float(self._num_or(inferred.get("exit_price"), 0.0)) > 0:
+                    self._journal_reconciled_close(
+                        symbol,
+                        nrec,
+                        owned,
+                        broker_qty,
+                        product,
+                        stats,
+                        inferred=inferred,
+                    )
+                    continue
+                open_slices.append((symbol, nrec, owned))
+            sum_owned = sum(owned for _key, _rec, owned in open_slices)
+            if open_slices and broker_qty < sum_owned:
+                message = (
+                    f"{broker_sym}: broker qty {broker_qty} is below the sum of channel "
+                    f"slices {sum_owned}. Slices were left unchanged."
                 )
-                fallback_exit = (
-                    float(inferred.get("exit_price"))
-                    if has_fill
-                    else 0.0
-                )
-                fallback_qty = (
-                    int(abs(self._num_or(inferred.get("exit_qty"), 0)))
-                    if has_fill
-                    else int(owned or self._num_or(nrec.get("entry_qty"), 0))
-                )
-                close_reason = (
-                    "RECONCILE_OCO_FILL"
-                    if inferred.get("source") == "oco_legs"
-                    else "RECONCILE_BROKER_FILL"
-                    if inferred.get("source") == "broker_positions"
-                    else "RECONCILE_FLAT"
-                )
-                self._record_completed_trade(
-                    symbol=symbol,
-                    active_rec=nrec,
-                    close_reason=close_reason,
-                    exit_price=fallback_exit,
-                    exit_qty=fallback_qty,
-                    close_order_id=str(inferred.get("order_id") or ""),
-                    exit_pending=not has_fill,
-                    exit_fill_source=str(inferred.get("source") or ("pending" if not has_fill else "")),
-                )
-            except Exception as e:
-                logger.warning(f"[RECONCILE] Could not journal closed trade for {symbol}: {e}")
-            logger.info(
-                f"[RECONCILE] Removing stale local trade {symbol} "
-                f"(owned={owned}, broker_{product}={broker_qty})."
-            )
-        self._save_all_trades(updated)
+                logger.warning(f"[RECONCILE] {message}")
+                stats["alerts"].append(message)
+            for symbol, nrec, _owned in open_slices:
+                updated[symbol] = nrec
+        self._commit_reconciled_book(local, updated)
 
         if not (include_rearm and Config.AUTO_REARM_PROTECTION):
             return stats
@@ -3446,7 +3525,7 @@ class Trader:
                 continue
             product = self._record_product(rec)
             if product == self.DEFAULT_PRODUCT:
-                pos = positions_map.get(symbol)
+                pos = positions_map.get(broker_symbol(symbol))
                 broker_qty = self._position_quantity(pos) if pos else 0
             else:
                 pos, broker_qty = self._get_open_position_for_symbol(symbol, product=product)
@@ -3513,12 +3592,14 @@ class Trader:
         if not symbol:
             return False
         local = self._load_active_trades()
-        if symbol not in local:
+        key = self._lookup_key(symbol, local)
+        if key is None:
             return False
+        symbol = broker_symbol(key)
 
         # Dry-run placeholder has no broker-side position/OCO; keep local row
         # until explicit EXIT_ALL so management messages still work predictably.
-        rec = self._normalize_active_trade_record(local.get(symbol))
+        rec = self._normalize_active_trade_record(local.get(key))
         if rec.get("smart_order_id") == self.DRY_RUN_PLACEHOLDER_ORDER_ID:
             return True
 
@@ -3535,7 +3616,7 @@ class Trader:
             if owned > 0 and open_qty != 0:
                 rec_aligned, shrunk = self._align_remaining_to_nrml_broker(rec, open_qty)
                 if shrunk:
-                    self._persist_active_trade_record(symbol, rec_aligned)
+                    self._persist_active_trade_record(key, rec_aligned)
                 return True
             if owned <= 0:
                 logger.info(
@@ -3579,29 +3660,34 @@ class Trader:
                 exit_pending=not has_fill,
                 exit_fill_source=str(inferred.get("source") or ("pending" if not has_fill else "")),
             )
-            self._remove_active_trade(symbol)
+            self._remove_active_trade(key)
             return False
         except Exception as e:
             logger.warning(f"Symbol reconcile failed for {symbol}: {e}")
             # Fail-open: don't delete local trade on transient broker/API error.
             return True
 
-    def resolve_active_symbol(self, symbol: str) -> str | None:
+    def resolve_active_symbol(self, symbol: str, channel_id: int | None = None) -> str | None:
         """
-        Resolve a management symbol to an active-book symbol.
-        Single source of truth for symbol reconciliation across components.
+        Resolve a management symbol to the broker symbol of one channel's slice.
         """
-        s = str(symbol or "").upper().strip()
+        s = broker_symbol(symbol).upper().strip()
         if not s:
             return None
         active = self._load_active_trades()
-        if s in active:
-            return s
         if not active:
             return None
+        channel = self.current_signal_channel() if channel_id is None else int(channel_id or 0)
 
-        # Fast-path variant matching (month-abbr/month-num and underlying aliases).
-        variant_hits = [v for v in self._variant_list(s) if v in active]
+        def allowed(key: str) -> bool:
+            if not channel or not is_book_key(key):
+                return True
+            return channel_id_of(key) == channel
+
+        names = [broker_symbol(key) for key in active if allowed(key)]
+        if s in {name.upper() for name in names}:
+            return s
+        variant_hits = [v for v in self._variant_list(s) if v.upper() in {name.upper() for name in names}]
         if len(variant_hits) == 1:
             return variant_hits[0]
         if len(variant_hits) > 1:
@@ -3612,8 +3698,8 @@ class Trader:
             return None
 
         candidates: list[str] = []
-        for k in active.keys():
-            got = self._parse_option_symbol_parts(str(k))
+        for name in names:
+            got = self._parse_option_symbol_parts(name)
             if not got:
                 continue
             if (
@@ -3621,21 +3707,20 @@ class Trader:
                 and str(req.get("option_type") or "") == str(got.get("option_type") or "")
                 and self._underlying_match(str(req.get("underlying") or ""), str(got.get("underlying") or ""))
             ):
-                candidates.append(str(k))
+                candidates.append(name)
 
         if len(candidates) == 1:
             return candidates[0]
         if not candidates:
             return None
 
-        # If multiple candidates exist, prefer exact parsed expiry match when available.
         req_exp = req.get("expiry")
         if isinstance(req_exp, datetime.date):
             exact = []
-            for c in candidates:
-                got = self._parse_option_symbol_parts(c)
+            for candidate in candidates:
+                got = self._parse_option_symbol_parts(candidate)
                 if got and got.get("expiry") == req_exp:
-                    exact.append(c)
+                    exact.append(candidate)
             if len(exact) == 1:
                 return exact[0]
 
@@ -3697,15 +3782,24 @@ class Trader:
             resolved = self.resolve_active_symbol(sym)
             if not resolved:
                 return f"⚠️ PROGRESS: no active trade matched for {sym}."
-            symbols = [resolved]
+            work = [(self.current_signal_channel(), resolved)]
         else:
-            symbols = [str(s) for s in active.keys() if str(s)]
+            work = []
+            for raw in active.keys():
+                text = str(raw or "")
+                if not text:
+                    continue
+                if is_book_key(text):
+                    work.append((channel_id_of(text), broker_symbol(text)))
+                else:
+                    work.append((self.current_signal_channel(), text))
 
         applied: list[str] = []
         errors: list[str] = []
         unchanged = 0
-        for sym in symbols:
+        for channel_id, sym in work:
             try:
+                self.bind_signal_channel(channel_id)
                 msg = self.sync_target_progression_for_symbol(sym)
                 if msg:
                     applied.append(f"• {sym}\n  {msg}")
@@ -3717,7 +3811,7 @@ class Trader:
 
         lines = [
             "🪜 Target progression (admin)",
-            f"Processed: {len(symbols)} | broker SL update / message: {len(applied)} | no change: {unchanged}",
+            f"Processed: {len(work)} | broker SL update / message: {len(applied)} | no change: {unchanged}",
         ]
         if applied:
             lines.append("\n".join(applied))
@@ -3742,11 +3836,142 @@ class Trader:
                 json.dump(data, f, indent=4)
             os.replace(tmp, path)
 
+    def bind_signal_channel(self, channel_id: int) -> None:
+        """Trade-book writes on this thread belong to this signal channel."""
+        self._signal_channel.channel_id = int(channel_id or 0)
+
+    def current_signal_channel(self) -> int:
+        return int(getattr(self._signal_channel, "channel_id", 0) or 0)
+
+    def slice_lock(self, channel_id: int, symbol: str) -> threading.Lock:
+        key = book_key(int(channel_id or 0), symbol)
+        with self._slice_locks_guard:
+            lock = self._slice_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._slice_locks[key] = lock
+            return lock
+
+    def _storage_key_for_new(self, symbol: str) -> str:
+        text = str(symbol or "")
+        if is_book_key(text):
+            return text
+        return book_key(self.current_signal_channel(), text)
+
+    def _lookup_key(self, symbol: str, trades: dict | None = None) -> str | None:
+        text = str(symbol or "")
+        book = trades if trades is not None else self._load_active_trades()
+        if text in book:
+            return text
+        channel = self.current_signal_channel()
+        if channel:
+            key = book_key(channel, text)
+            if key in book:
+                return key
+        broker = broker_symbol(text)
+        matches = [key for key in book if broker_symbol(key) == broker]
+        if channel:
+            matches = [key for key in matches if not is_book_key(key) or channel_id_of(key) == channel]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def has_open_slice(self, channel_id: int, symbol: str) -> bool:
+        key = book_key(int(channel_id or 0), symbol)
+        trades = self._load_active_trades()
+        if key in trades:
+            return True
+        broker = broker_symbol(symbol)
+        for existing, raw in trades.items():
+            if broker_symbol(existing) != broker:
+                continue
+            if is_book_key(existing) and channel_id_of(existing) == int(channel_id or 0):
+                return True
+            if not is_book_key(existing):
+                rec_channel = 0
+                if isinstance(raw, dict):
+                    try:
+                        rec_channel = int(raw.get("signal_channel_id") or 0)
+                    except (TypeError, ValueError):
+                        rec_channel = 0
+                if rec_channel in (0, int(channel_id or 0)):
+                    return True
+        return False
+
+    def channel_has_open_or_pending(self, channel_id: int) -> bool:
+        cid = int(channel_id or 0)
+        for key, raw in self._load_active_trades().items():
+            if is_book_key(key) and channel_id_of(key) == cid:
+                return True
+            if isinstance(raw, dict) and int(raw.get("signal_channel_id") or 0) == cid:
+                return True
+        for item in self._load_pending():
+            if not isinstance(item, dict):
+                continue
+            try:
+                item_channel = int(item.get("signal_channel_id") or 0)
+            except (TypeError, ValueError):
+                item_channel = 0
+            if item_channel == cid:
+                return True
+        return False
+
     def _load_active_trades(self) -> dict:
         return db.get_active_trades(account_id=self.account_id)
 
+    def _upsert_slice(self, key: str, rec: dict) -> None:
+        payload = self._normalize_active_trade_record(rec)
+        if is_book_key(key):
+            channel = channel_id_of(key)
+            symbol = broker_symbol(key)
+        else:
+            try:
+                channel = int(payload.get("signal_channel_id") or self.current_signal_channel() or 0)
+            except (TypeError, ValueError):
+                channel = self.current_signal_channel()
+            symbol = broker_symbol(key)
+        payload["signal_channel_id"] = int(channel)
+        payload["trading_symbol"] = symbol
+        db.upsert_active_trade(symbol, payload, self.account_id, channel_id=int(channel))
+
+    def _delete_slice(self, key: str) -> None:
+        if is_book_key(key):
+            channel = channel_id_of(key)
+            symbol = broker_symbol(key)
+        else:
+            channel = self.current_signal_channel()
+            symbol = broker_symbol(key)
+        db.delete_active_trade(symbol, self.account_id, channel_id=int(channel))
+
+    def _commit_reconciled_book(self, previous: dict, updated: dict) -> None:
+        """Write reconciled slices without deleting a row this pass did not load."""
+        for key, rec in updated.items():
+            self._upsert_slice(key, rec if isinstance(rec, dict) else {"smart_order_id": str(rec or "")})
+        for key in previous:
+            if key not in updated:
+                self._delete_slice(key)
+
+    def _resolved_storage_key(self, key: str, rec: dict) -> str:
+        payload = self._normalize_active_trade_record(rec)
+        if is_book_key(key):
+            return book_key(channel_id_of(key), broker_symbol(key))
+        try:
+            channel = int(payload.get("signal_channel_id") or self.current_signal_channel() or 0)
+        except (TypeError, ValueError):
+            channel = self.current_signal_channel()
+        return book_key(channel, key)
+
     def _save_all_trades(self, trades_dict: dict) -> None:
-        db.replace_all_active_trades(trades_dict, account_id=self.account_id)
+        """Replace this account's book with the given slices."""
+        existing = self._load_active_trades()
+        kept: set[str] = set()
+        for key, rec in (trades_dict or {}).items():
+            payload = rec if isinstance(rec, dict) else {"smart_order_id": str(rec or "")}
+            self._upsert_slice(str(key), payload)
+            kept.add(self._resolved_storage_key(str(key), payload))
+        for key in existing:
+            if key not in kept:
+                self._delete_slice(key)
 
     @staticmethod
     def _normalize_active_trade_record(record) -> dict:
@@ -4009,35 +4234,36 @@ class Trader:
 
     def _set_exit_lock(self, symbol: str, *, lock_id: str, reason: str = "") -> None:
         trades = self._load_active_trades()
-        if symbol not in trades:
+        key = self._lookup_key(symbol, trades)
+        if key is None:
             return
-        rec = self._normalize_active_trade_record(trades.get(symbol))
+        rec = self._normalize_active_trade_record(trades.get(key))
         rec["exit_in_progress"] = True
         rec["exit_lock_id"] = str(lock_id or "")
         rec["exit_started_at"] = float(time.time())
         rec["exit_reason"] = str(reason or "")
         rec["fsm_state"] = TradeState.EXITING.value
-        trades[symbol] = rec
-        self._save_all_trades(trades)
+        self._upsert_slice(key, rec)
 
     def _clear_exit_lock(self, symbol: str) -> None:
         trades = self._load_active_trades()
-        if symbol not in trades:
+        key = self._lookup_key(symbol, trades)
+        if key is None:
             return
-        rec = self._normalize_active_trade_record(trades.get(symbol))
+        rec = self._normalize_active_trade_record(trades.get(key))
         rec["exit_in_progress"] = False
         rec.pop("exit_lock_id", None)
         rec.pop("exit_started_at", None)
         rec.pop("exit_reason", None)
         rec["fsm_state"] = TradeState.ACTIVE.value
-        trades[symbol] = rec
-        self._save_all_trades(trades)
+        self._upsert_slice(key, rec)
 
     def _get_active_trade_record(self, symbol: str) -> dict | None:
-        rec = self._load_active_trades().get(symbol)
-        if rec is None:
+        trades = self._load_active_trades()
+        key = self._lookup_key(symbol, trades)
+        if key is None:
             return None
-        return self._normalize_active_trade_record(rec)
+        return self._normalize_active_trade_record(trades.get(key))
 
     def _save_active_trade(
         self,
@@ -4061,7 +4287,8 @@ class Trader:
         product: str | None = None,
     ):
         trades = self._load_active_trades()
-        current = self._normalize_active_trade_record(trades.get(symbol))
+        key = self._lookup_key(symbol, trades) or self._storage_key_for_new(symbol)
+        current = self._normalize_active_trade_record(trades.get(key))
         oid = str(order_id or "")
         current["smart_order_id"] = oid
         if stop_loss is not None:
@@ -4228,14 +4455,15 @@ class Trader:
             current["fsm_state"] = TradeState.EXITING.value
         else:
             current["fsm_state"] = TradeState.ACTIVE.value
-        trades[symbol] = current
-        self._save_all_trades(trades)
+        current["signal_channel_id"] = channel_id_of(key) if is_book_key(key) else self.current_signal_channel()
+        current["trading_symbol"] = broker_symbol(symbol)
+        self._upsert_slice(key, current)
 
     def _remove_active_trade(self, symbol):
         trades = self._load_active_trades()
-        if symbol in trades:
-            del trades[symbol]
-            self._save_all_trades(trades)
+        key = self._lookup_key(symbol, trades)
+        if key is not None:
+            self._delete_slice(key)
 
     def _get_order_id(self, symbol):
         rec = self._get_active_trade_record(symbol)
@@ -4368,8 +4596,8 @@ class Trader:
 
     def _persist_active_trade_record(self, symbol: str, rec: dict) -> None:
         trades = self._load_active_trades()
-        trades[symbol] = self._normalize_active_trade_record(rec)
-        self._save_all_trades(trades)
+        key = self._lookup_key(symbol, trades) or self._storage_key_for_new(symbol)
+        self._upsert_slice(key, rec)
 
     @staticmethod
     def _snap_qty_to_lot_size(qty: int, lot_size: int) -> int:
@@ -4826,9 +5054,10 @@ class Trader:
         vol_sl_rearm_done_for: str | None = None,
     ):
         trades = self._load_active_trades()
-        if symbol not in trades:
+        key = self._lookup_key(symbol, trades)
+        if key is None:
             return
-        rec = self._normalize_active_trade_record(trades[symbol])
+        rec = self._normalize_active_trade_record(trades[key])
         if stop_loss is not None:
             rec["stop_loss"] = float(stop_loss)
         if target is not None:
@@ -4864,8 +5093,7 @@ class Trader:
         if isinstance(rec.get("protection_plan_legs"), list):
             rec["protection_plan_version"] = max(1, int(self._num_or(rec.get("protection_plan_version"), 1))) + 1
             rec["protection_materialized_at"] = self._now_ist_iso()
-        trades[symbol] = rec
-        self._save_all_trades(trades)
+        self._persist_active_trade_record(key, rec)
 
     def _broker_sl_for_target_modify(
         self,
@@ -5886,9 +6114,17 @@ class Trader:
         db.replace_pending_entries(items, account_id=self.account_id)
 
     def _append_pending(self, item):
-        items = self._load_pending()
-        items.append(item)
-        self._save_pending(items)
+        if isinstance(item, dict) and not item.get("signal_channel_id"):
+            channel = self.current_signal_channel()
+            if channel:
+                item["signal_channel_id"] = int(channel)
+                trade_data = item.get("trade_data")
+                if isinstance(trade_data, dict) and not trade_data.get("signal_channel_id"):
+                    trade_data["signal_channel_id"] = int(channel)
+        with self._pending_lock:
+            items = self._load_pending()
+            items.append(item)
+            self._save_pending(items)
 
     def clear_pending_entries(self) -> int:
         """Clear pending entry queue and return number of removed items."""
@@ -6108,7 +6344,7 @@ class Trader:
           - Index weekly: NIFTY2650524200CE (yy + m + dd + strike + opt, padded or compact month)
           - Stock monthly: WIPRO26APR200PE, 360ONE26AUG1180CE (yy + MON + strike + opt)
         """
-        s = str(symbol or "").upper().strip()
+        s = broker_symbol(symbol).upper().strip()
         if not s:
             return None
         m = re.match(
@@ -6646,6 +6882,7 @@ class Trader:
 
     def _ltp_suffix_for_symbol(self, symbol: str) -> str:
         """Best-effort LTP suffix for order-related user alerts."""
+        symbol = broker_symbol(symbol)
         if not symbol or self.client is None:
             return ""
         try:
@@ -6820,7 +7057,7 @@ class Trader:
                 smart_order_type=self.client.SMART_ORDER_TYPE_OCO,
                 reference_id=oco_ref,
                 segment=segment,
-                trading_symbol=symbol,
+                trading_symbol=broker_symbol(symbol),
                 quantity=leg_qty,
                 net_position_quantity=leg_qty,
                 transaction_type="SELL",
@@ -6873,7 +7110,7 @@ class Trader:
                     smart_order_type=self.client.SMART_ORDER_TYPE_OCO,
                     reference_id=retry_ref,
                     segment=segment,
-                    trading_symbol=symbol,
+                    trading_symbol=broker_symbol(symbol),
                     quantity=leg_qty,
                     net_position_quantity=leg_qty,
                     transaction_type="SELL",
@@ -7084,7 +7321,7 @@ class Trader:
             product=product_type,
             quantity=quantity,
             segment=segment,
-            trading_symbol=symbol,
+            trading_symbol=broker_symbol(symbol),
             transaction_type=action,
             price=0.0,
         )
@@ -7466,7 +7703,14 @@ class Trader:
             except Exception as e:
                 logger.error(f"Pending queue item error: {e}")
                 kept.append(p)
-        self._save_pending(kept)
+        with self._pending_lock:
+            current = self._load_pending()
+            started_ids = {str(item.get("id")) for item in items if isinstance(item, dict) and item.get("id")}
+            newcomers = [
+                item for item in current
+                if isinstance(item, dict) and item.get("id") and str(item.get("id")) not in started_ids
+            ]
+            self._save_pending(kept + newcomers)
         return out
 
     def _queue_single(
@@ -7965,6 +8209,11 @@ class Trader:
         Main entry point for trade execution.
         Returns a string summary of the action taken.
         """
+        if trade_data.get("signal_channel_id") not in (None, ""):
+            try:
+                self.bind_signal_channel(int(trade_data.get("signal_channel_id") or 0))
+            except (TypeError, ValueError):
+                self.bind_signal_channel(0)
         action_upper = str((trade_data or {}).get("action") or "").upper()
         is_spread_entry = bool((trade_data or {}).get("spread") and (trade_data or {}).get("legs"))
         if action_upper in ("BUY", "SELL") or is_spread_entry:
@@ -7984,7 +8233,17 @@ class Trader:
 
         action = trade_data.get("action")
         symbol = trade_data.get("stock")
-        
+        if is_book_key(str(symbol or "")):
+            self.bind_signal_channel(channel_id_of(symbol))
+            symbol = broker_symbol(symbol)
+            trade_data["stock"] = symbol
+            trade_data["trading_symbol"] = symbol
+        elif trade_data.get("signal_channel_id") not in (None, ""):
+            try:
+                self.bind_signal_channel(int(trade_data.get("signal_channel_id") or 0))
+            except (TypeError, ValueError):
+                self.bind_signal_channel(0)
+
         if not symbol:
             logger.warning("[STAGE 4] execute_trade called with no symbol — skipping.")
             return None
@@ -8200,7 +8459,7 @@ class Trader:
                         product=product,
                         quantity=int(flat_qty),
                         segment=seg,
-                        trading_symbol=symbol,
+                        trading_symbol=broker_symbol(symbol),
                         transaction_type=tx,
                         price=0.0,
                     )

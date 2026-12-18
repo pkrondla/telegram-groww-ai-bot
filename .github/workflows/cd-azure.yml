@@ -58,8 +58,7 @@ jobs:
           REGISTRY_PASSWORD: ${{ secrets.GHCR_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-          TELEGRAM_TARGET_CHAT_ID: ${{ secrets.TELEGRAM_TARGET_CHAT_ID }}
-          TELEGRAM_SIGNAL_CHAT_ID: ${{ vars.TELEGRAM_SIGNAL_CHAT_ID || secrets.TELEGRAM_SIGNAL_CHAT_ID }}
+          TELEGRAM_SIGNAL_CHAT_IDS: ${{ vars.TELEGRAM_SIGNAL_CHAT_IDS || secrets.TELEGRAM_SIGNAL_CHAT_IDS }}
           TELEGRAM_ALERTS_CHAT_ID: ${{ vars.TELEGRAM_ALERTS_CHAT_ID || secrets.TELEGRAM_ALERTS_CHAT_ID }}
           TELEGRAM_COMMAND_CHAT_ID: ${{ vars.TELEGRAM_COMMAND_CHAT_ID || secrets.TELEGRAM_COMMAND_CHAT_ID }}
           TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
@@ -171,7 +170,7 @@ jobs:
                         "value": {
                             "telegram-api-id": os.environ["TELEGRAM_API_ID"],
                             "telegram-api-hash": os.environ["TELEGRAM_API_HASH"],
-                            "telegram-target-chat-id": os.environ["TELEGRAM_TARGET_CHAT_ID"],
+                            "telegram-signal-chat-ids": os.environ["TELEGRAM_SIGNAL_CHAT_IDS"],
                             "telegram-admin-id": os.environ["TELEGRAM_ADMIN_ID"],
                             "telegram-bot-token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
                             "openai-api-key": os.environ["OPENAI_API_KEY"],
@@ -189,7 +188,7 @@ jobs:
                             {"name": "TELEGRAM_SESSION_NAME", "value": "session_name"},
                             {"name": "TELEGRAM_API_ID", "secretRef": "telegram-api-id"},
                             {"name": "TELEGRAM_API_HASH", "secretRef": "telegram-api-hash"},
-                            {"name": "TELEGRAM_TARGET_CHAT_ID", "secretRef": "telegram-target-chat-id"},
+                            {"name": "TELEGRAM_SIGNAL_CHAT_IDS", "secretRef": "telegram-signal-chat-ids"},
                             {"name": "TELEGRAM_ADMIN_ID", "secretRef": "telegram-admin-id"},
                             {"name": "TELEGRAM_BOT_TOKEN", "secretRef": "telegram-bot-token"},
                             {"name": "OPENAI_API_KEY", "secretRef": "openai-api-key"},
@@ -257,7 +256,6 @@ jobs:
                 {"name": name, "value": os.environ[name]} for name in plain_env_names
             )
             optional_chat_secrets = {
-                "TELEGRAM_SIGNAL_CHAT_ID": "telegram-signal-chat-id",
                 "TELEGRAM_ALERTS_CHAT_ID": "telegram-alerts-chat-id",
                 "TELEGRAM_COMMAND_CHAT_ID": "telegram-command-chat-id",
             }

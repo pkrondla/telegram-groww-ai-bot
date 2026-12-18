@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.bootstrap import repo_root
@@ -22,6 +23,23 @@ def _quote_env_value(value: str) -> str:
         return value
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def remove_env_var(key: str, path: Path | None = None) -> bool:
+    """Drop KEY= lines from a dotenv file. Returns True when the file exists."""
+    env_path = path or dotenv_path()
+    if not env_path.exists():
+        return False
+    key_pattern = re.compile(rf"^{re.escape(key)}=")
+    lines = env_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = []
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped and not stripped.startswith("#") and key_pattern.match(stripped):
+            continue
+        kept.append(line)
+    env_path.write_text("".join(kept), encoding="utf-8")
+    return True
 
 
 def update_env_var(key: str, value: str, path: Path | None = None) -> bool:
@@ -202,8 +220,78 @@ def parse_chat_id(raw) -> int | None:
     return value if value != 0 else None
 
 
+_DISABLED_FLAGS = {"disabled", "off", "false", "0"}
+
+
+@dataclass(frozen=True)
+class SignalChannel:
+    chat_id: int
+    enabled: bool = True
+
+
+def parse_signal_channels(raw) -> list[SignalChannel]:
+    """Parse ``-1001,-1002:disabled`` or a list of ``{chat_id, enabled}`` objects."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        channels: list[SignalChannel] = []
+        seen: set[int] = set()
+        for item in raw:
+            if isinstance(item, SignalChannel):
+                parsed = [item]
+            elif isinstance(item, dict):
+                chat_id = parse_chat_id(item.get("chat_id"))
+                if chat_id is None:
+                    continue
+                enabled = item.get("enabled", True)
+                if isinstance(enabled, str):
+                    enabled = enabled.strip().lower() not in _DISABLED_FLAGS
+                parsed = [SignalChannel(chat_id, bool(enabled))]
+            else:
+                parsed = parse_signal_channels(item)
+            for channel in parsed:
+                if channel.chat_id in seen:
+                    continue
+                seen.add(channel.chat_id)
+                channels.append(channel)
+        return channels
+
+    text = str(raw).strip()
+    if not text:
+        return []
+    channels = []
+    seen = set()
+    for part in re.split(r"[\s,;]+", text):
+        token = part.strip()
+        if not token:
+            continue
+        enabled = True
+        id_text = token
+        if ":" in token:
+            id_text, flag = token.split(":", 1)
+            enabled = flag.strip().lower() not in _DISABLED_FLAGS
+        chat_id = parse_chat_id(id_text)
+        if chat_id is None or chat_id in seen:
+            continue
+        seen.add(chat_id)
+        channels.append(SignalChannel(chat_id, enabled))
+    return channels
+
+
+def format_signal_channels(channels) -> str:
+    parts: list[str] = []
+    for channel in channels or []:
+        chat_id = parse_chat_id(getattr(channel, "chat_id", None))
+        if chat_id is None:
+            continue
+        if getattr(channel, "enabled", True):
+            parts.append(str(chat_id))
+        else:
+            parts.append(f"{chat_id}:disabled")
+    return ",".join(parts)
+
+
 _CHAT_FILE_KEYS = {
-    "signal_chat_id": ("TELEGRAM_SIGNAL_CHAT_ID", "TELEGRAM_TARGET_CHAT_ID"),
     "alerts_chat_id": ("TELEGRAM_ALERTS_CHAT_ID",),
     "command_chat_id": ("TELEGRAM_COMMAND_CHAT_ID",),
 }
@@ -225,6 +313,9 @@ def load_telegram_chat_overrides(db_path: str | None = None) -> None:
         return
     if not isinstance(data, dict):
         return
+    channels = parse_signal_channels(data.get("signal_channels"))
+    if channels:
+        os.environ["TELEGRAM_SIGNAL_CHAT_IDS"] = format_signal_channels(channels)
     for json_key, env_keys in _CHAT_FILE_KEYS.items():
         chat_id = parse_chat_id(data.get(json_key))
         if chat_id is None:
@@ -235,14 +326,17 @@ def load_telegram_chat_overrides(db_path: str | None = None) -> None:
 
 def save_telegram_chats(
     *,
-    signal_chat_id: int | None,
+    signal_channels,
     alerts_chat_id: int | None,
     command_chat_id: int | None,
     db_path: str | None = None,
 ) -> Path:
     path = telegram_chats_path(db_path)
     payload = {
-        "signal_chat_id": signal_chat_id,
+        "signal_channels": [
+            {"chat_id": int(channel.chat_id), "enabled": bool(channel.enabled)}
+            for channel in parse_signal_channels(signal_channels)
+        ],
         "alerts_chat_id": alerts_chat_id,
         "command_chat_id": command_chat_id,
     }

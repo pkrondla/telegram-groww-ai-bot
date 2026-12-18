@@ -81,8 +81,7 @@ jobs:
       # - WINRM_HOST: public IP or DNS for the Windows EC2 instance
       # - WINRM_USERNAME: Windows login user (for example, Administrator)
       # - GROWW_ACCOUNTS_JSON: Groww account array (edit this to add accounts)
-      # - TELEGRAM_TARGET_CHAT_ID
-      # - TELEGRAM_SIGNAL_CHAT_ID (optional alias for the signal channel)
+      # - TELEGRAM_SIGNAL_CHAT_IDS (comma-separated signal channel ids)
       # - TELEGRAM_ALERTS_CHAT_ID (optional; defaults to the admin private chat)
       # - TELEGRAM_COMMAND_CHAT_ID (optional; defaults to the admin private chat)
       # - TELEGRAM_ADMIN_ID
@@ -117,8 +116,7 @@ jobs:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_PHONE: ${{ secrets.TELEGRAM_PHONE }}
-          TELEGRAM_TARGET_CHAT_ID: ${{ vars.TELEGRAM_TARGET_CHAT_ID || secrets.TELEGRAM_TARGET_CHAT_ID }}
-          TELEGRAM_SIGNAL_CHAT_ID: ${{ vars.TELEGRAM_SIGNAL_CHAT_ID || secrets.TELEGRAM_SIGNAL_CHAT_ID }}
+          TELEGRAM_SIGNAL_CHAT_IDS: ${{ vars.TELEGRAM_SIGNAL_CHAT_IDS || secrets.TELEGRAM_SIGNAL_CHAT_IDS }}
           TELEGRAM_ALERTS_CHAT_ID: ${{ vars.TELEGRAM_ALERTS_CHAT_ID || secrets.TELEGRAM_ALERTS_CHAT_ID }}
           TELEGRAM_COMMAND_CHAT_ID: ${{ vars.TELEGRAM_COMMAND_CHAT_ID || secrets.TELEGRAM_COMMAND_CHAT_ID }}
           TELEGRAM_ADMIN_ID: ${{ vars.TELEGRAM_ADMIN_ID || secrets.TELEGRAM_ADMIN_ID }}
@@ -217,8 +215,7 @@ jobs:
               f"TELEGRAM_API_ID={clean('TELEGRAM_API_ID')}",
               f"TELEGRAM_API_HASH={clean('TELEGRAM_API_HASH')}",
               f"TELEGRAM_PHONE={clean('TELEGRAM_PHONE')}",
-              f"TELEGRAM_TARGET_CHAT_ID={clean('TELEGRAM_TARGET_CHAT_ID')}",
-              f"TELEGRAM_SIGNAL_CHAT_ID={clean('TELEGRAM_SIGNAL_CHAT_ID')}",
+              f"TELEGRAM_SIGNAL_CHAT_IDS={clean('TELEGRAM_SIGNAL_CHAT_IDS')}",
               f"TELEGRAM_ALERTS_CHAT_ID={clean('TELEGRAM_ALERTS_CHAT_ID')}",
               f"TELEGRAM_COMMAND_CHAT_ID={clean('TELEGRAM_COMMAND_CHAT_ID')}",
               f"TELEGRAM_ADMIN_ID={clean('TELEGRAM_ADMIN_ID')}",

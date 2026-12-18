@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 os.environ.setdefault("TELEGRAM_API_ID",       "1")
 os.environ.setdefault("TELEGRAM_API_HASH",     "x")
-os.environ.setdefault("TELEGRAM_TARGET_CHAT_ID","1")
+os.environ.setdefault("TELEGRAM_SIGNAL_CHAT_IDS","1")
 os.environ.setdefault("TELEGRAM_ADMIN_ID",     "1")
 os.environ.setdefault("OPENAI_API_KEY",        "x")
 

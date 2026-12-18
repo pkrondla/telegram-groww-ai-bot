@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 os.environ.setdefault("TELEGRAM_API_ID", "1")
 os.environ.setdefault("TELEGRAM_API_HASH", "x")
-os.environ.setdefault("TELEGRAM_TARGET_CHAT_ID", "1")
+os.environ.setdefault("TELEGRAM_SIGNAL_CHAT_IDS", "1")
 os.environ.setdefault("TELEGRAM_ADMIN_ID", "1")
 os.environ.setdefault("OPENAI_API_KEY", "x")
 
@@ -350,7 +350,7 @@ class TestReconcileOwnedFlat(unittest.TestCase):
             ]
         }
         self.assertTrue(t.reconcile_trade_symbol(symbol))
-        self.assertIn(symbol, t._load_active_trades())
+        self.assertTrue(any(str(key).endswith(symbol) for key in t._load_active_trades()))
 
     def test_reconcile_drops_when_owned_zero_despite_broker_leftover(self):
         t = _trader()
@@ -377,7 +377,7 @@ class TestReconcileOwnedFlat(unittest.TestCase):
             ]
         }
         self.assertFalse(t.reconcile_trade_symbol(symbol))
-        self.assertNotIn(symbol, t._load_active_trades())
+        self.assertFalse(any(str(key).endswith(symbol) for key in t._load_active_trades()))
 
     def test_reconcile_drops_when_nrml_flat(self):
         t = _trader()
@@ -404,7 +404,7 @@ class TestReconcileOwnedFlat(unittest.TestCase):
             ]
         }
         self.assertFalse(t.reconcile_trade_symbol(symbol))
-        self.assertNotIn(symbol, t._load_active_trades())
+        self.assertFalse(any(str(key).endswith(symbol) for key in t._load_active_trades()))
 
 
 if __name__ == "__main__":

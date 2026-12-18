@@ -33,7 +33,7 @@
       "value": {
         "telegram-api-id": "replace-me",
         "telegram-api-hash": "replace-me",
-        "telegram-target-chat-id": "replace-me",
+        "telegram-signal-chat-ids": "replace-me",
         "telegram-admin-id": "replace-me",
         "telegram-bot-token": "replace-me",
         "openai-api-key": "replace-me",
@@ -79,8 +79,8 @@
           "secretRef": "telegram-api-hash"
         },
         {
-          "name": "TELEGRAM_TARGET_CHAT_ID",
-          "secretRef": "telegram-target-chat-id"
+          "name": "TELEGRAM_SIGNAL_CHAT_IDS",
+          "secretRef": "telegram-signal-chat-ids"
         },
         {
           "name": "TELEGRAM_ADMIN_ID",

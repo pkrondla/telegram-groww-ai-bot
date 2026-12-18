@@ -10,7 +10,7 @@ from pathlib import Path
 
 os.environ.setdefault("TELEGRAM_API_ID", "1")
 os.environ.setdefault("TELEGRAM_API_HASH", "x")
-os.environ.setdefault("TELEGRAM_TARGET_CHAT_ID", "-1001")
+os.environ.setdefault("TELEGRAM_SIGNAL_CHAT_IDS", "-1001")
 os.environ.setdefault("TELEGRAM_ADMIN_ID", "42")
 os.environ.setdefault("OPENAI_API_KEY", "x")
 
@@ -55,8 +55,7 @@ class TestChatRouting(unittest.TestCase):
         self._env = {
             key: os.environ.get(key)
             for key in (
-                "TELEGRAM_SIGNAL_CHAT_ID",
-                "TELEGRAM_TARGET_CHAT_ID",
+                "TELEGRAM_SIGNAL_CHAT_IDS",
                 "TELEGRAM_ALERTS_CHAT_ID",
                 "TELEGRAM_COMMAND_CHAT_ID",
                 "TELEGRAM_ADMIN_ID",
@@ -64,7 +63,6 @@ class TestChatRouting(unittest.TestCase):
                 "DOTENV_PATH",
             )
         }
-        self._target = Config.TARGET_CHAT_ID
         self._admin = Config.ADMIN_ID
 
     def tearDown(self):
@@ -73,63 +71,60 @@ class TestChatRouting(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-        Config.TARGET_CHAT_ID = self._target
         Config.ADMIN_ID = self._admin
 
     def _use(self, **ids):
-        os.environ["TELEGRAM_TARGET_CHAT_ID"] = str(ids.get("target", SIGNAL))
-        os.environ.pop("TELEGRAM_SIGNAL_CHAT_ID", None)
+        os.environ["TELEGRAM_SIGNAL_CHAT_IDS"] = str(ids.get("signals", SIGNAL))
         os.environ.pop("TELEGRAM_ALERTS_CHAT_ID", None)
         os.environ.pop("TELEGRAM_COMMAND_CHAT_ID", None)
-        if "signal" in ids:
-            os.environ["TELEGRAM_SIGNAL_CHAT_ID"] = str(ids["signal"])
         if "alerts" in ids:
             os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(ids["alerts"])
         if "commands" in ids:
             os.environ["TELEGRAM_COMMAND_CHAT_ID"] = str(ids["commands"])
-        Config.TARGET_CHAT_ID = int(os.environ["TELEGRAM_SIGNAL_CHAT_ID"]) if "signal" in ids else int(
-            os.environ["TELEGRAM_TARGET_CHAT_ID"]
-        )
         Config.ADMIN_ID = ADMIN
 
     def test_defaults_keep_alerts_and_commands_on_the_admin(self):
         self._use()
-        self.assertEqual(Config.signal_chat_id(), SIGNAL)
+        self.assertEqual(Config.enabled_signal_chat_ids(), [SIGNAL])
         self.assertEqual(Config.alerts_chat_id(), ADMIN)
         self.assertEqual(Config.command_chat_id(), ADMIN)
 
     def test_explicit_ids_and_shared_signal_alerts_channel(self):
         self._use(alerts=SIGNAL, commands=COMMANDS)
-        self.assertEqual(Config.signal_chat_id(), SIGNAL)
+        self.assertEqual(Config.enabled_signal_chat_ids(), [SIGNAL])
         self.assertEqual(Config.alerts_chat_id(), SIGNAL)
-        self.assertFalse(should_forward_signal_message(Config.signal_chat_id(), Config.alerts_chat_id()))
+        self.assertFalse(
+            should_forward_signal_message(Config.enabled_signal_chat_ids()[0], Config.alerts_chat_id())
+        )
 
     def test_different_alerts_channel_is_forwarded(self):
         self._use(alerts=ALERTS)
         self.assertTrue(should_forward_signal_message(SIGNAL, ALERTS))
         self.assertFalse(should_forward_signal_message(SIGNAL, SIGNAL))
 
-    def test_signal_alias_wins_over_target(self):
-        self._use(signal=-100999)
-        self.assertEqual(Config.signal_chat_id(), -100999)
+    def test_disabled_channel_stays_in_the_list(self):
+        self._use(signals=f"{SIGNAL},{ALERTS}:disabled")
+        self.assertEqual(Config.enabled_signal_chat_ids(), [SIGNAL])
+        self.assertEqual([channel.chat_id for channel in Config.signal_channels()], [SIGNAL, ALERTS])
+        self.assertFalse(Config.is_enabled_signal_chat(ALERTS))
 
     def test_admin_command_updates_and_persists(self):
         self._use()
         with tempfile.TemporaryDirectory() as tmp:
             env_path = Path(tmp) / ".env"
-            env_path.write_text("TELEGRAM_TARGET_CHAT_ID=-100111\n", encoding="utf-8")
+            env_path.write_text("TELEGRAM_SIGNAL_CHAT_IDS=-100111\n", encoding="utf-8")
             os.environ["DOTENV_PATH"] = str(env_path)
             os.environ["DB_PATH"] = str(Path(tmp) / "trading_bot.db")
             note = Config.set_telegram_chat("alerts", SIGNAL)
             self.assertIn("telegram_chats.json", note)
             self.assertEqual(Config.alerts_chat_id(), SIGNAL)
-            self.assertEqual(Config.signal_chat_id(), SIGNAL)
+            self.assertEqual(Config.enabled_signal_chat_ids(), [SIGNAL])
             self.assertFalse(
-                should_forward_signal_message(Config.signal_chat_id(), Config.alerts_chat_id())
+                should_forward_signal_message(Config.enabled_signal_chat_ids()[0], Config.alerts_chat_id())
             )
             stored = json.loads((Path(tmp) / "telegram_chats.json").read_text(encoding="utf-8"))
             self.assertEqual(stored["alerts_chat_id"], SIGNAL)
-            self.assertEqual(stored["signal_chat_id"], SIGNAL)
+            self.assertEqual(stored["signal_channels"], [{"chat_id": SIGNAL, "enabled": True}])
             text = env_path.read_text(encoding="utf-8")
             self.assertIn(f"TELEGRAM_ALERTS_CHAT_ID={SIGNAL}", text)
 
@@ -155,7 +150,11 @@ class TestAdminCommands(unittest.TestCase):
         dummy = object()
         self.assertEqual(parse(dummy, "CHANNELS"), "channels_status")
         self.assertEqual(parse(dummy, "/channel"), "channels_status")
-        self.assertEqual(parse(dummy, "CHANNEL SIGNAL -100111"), "channel_set:signal:-100111")
+        self.assertEqual(parse(dummy, "CHANNEL SIGNAL -100111"), "channel_signal_add:-100111")
+        self.assertEqual(parse(dummy, "CHANNEL SIGNAL ADD -100222"), "channel_signal_add:-100222")
+        self.assertEqual(parse(dummy, "CHANNEL SIGNAL REMOVE -100222"), "channel_signal_remove:-100222")
+        self.assertEqual(parse(dummy, "CHANNEL SIGNAL DISABLE -100222"), "channel_signal_disable:-100222")
+        self.assertEqual(parse(dummy, "channel signal enable -100222"), "channel_signal_enable:-100222")
         self.assertEqual(parse(dummy, "channel alerts -100222"), "channel_set:alerts:-100222")
         self.assertEqual(parse(dummy, "/channel commands 42"), "channel_set:commands:42")
         self.assertEqual(parse(dummy, "STATUS"), "status")

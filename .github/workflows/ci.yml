@@ -42,7 +42,7 @@ jobs:
         env:
           TELEGRAM_API_ID: "1"
           TELEGRAM_API_HASH: "test"
-          TELEGRAM_TARGET_CHAT_ID: "1"
+          TELEGRAM_SIGNAL_CHAT_IDS: "1"
           TELEGRAM_ADMIN_ID: "1"
           OPENAI_API_KEY: "test"
         run: python -m pytest

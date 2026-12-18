@@ -2,11 +2,15 @@ import os
 import sys
 from dotenv import load_dotenv
 from src.core.env_file import (
+    SignalChannel,
     dotenv_path,
+    format_signal_channels,
     load_fixed_lots_overrides,
     load_telegram_chat_overrides,
     parse_chat_id,
     parse_fixed_lots,
+    parse_signal_channels,
+    remove_env_var,
     save_fixed_lots,
     save_telegram_chats,
     update_env_var,
@@ -38,12 +42,6 @@ class Config:
     # at startup and back again on clean shutdown.  This lets Telethon work against a
     # local path (no SMB locking) while still surviving container restarts.
     SESSION_PERSISTENT_PATH = os.getenv("SESSION_PERSISTENT_PATH", "").strip()
-    # Signal channel. TELEGRAM_SIGNAL_CHAT_ID wins; TELEGRAM_TARGET_CHAT_ID remains
-    # the legacy name for the same chat.
-    TARGET_CHAT_ID = (
-        parse_chat_id(os.getenv("TELEGRAM_SIGNAL_CHAT_ID"))
-        or parse_chat_id(os.getenv("TELEGRAM_TARGET_CHAT_ID"))
-    )
     # User allowed to send admin commands. Not the alerts channel.
     ADMIN_ID = parse_chat_id(os.getenv("TELEGRAM_ADMIN_ID"))
     BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -66,7 +64,6 @@ class Config:
     _REQUIRED = {
         "TELEGRAM_API_ID":      "API_ID",
         "TELEGRAM_API_HASH":    "API_HASH",
-        "TELEGRAM_TARGET_CHAT_ID": "TARGET_CHAT_ID",
         "TELEGRAM_ADMIN_ID":    "ADMIN_ID",
         "OPENAI_API_KEY":       "OPENAI_API_KEY",
     }
@@ -82,6 +79,8 @@ class Config:
             for env_name, attr in cls._REQUIRED.items()
             if not getattr(cls, attr)
         ]
+        if not cls.signal_channels():
+            missing.append("TELEGRAM_SIGNAL_CHAT_IDS")
         if missing:
             lines = "\n".join(f"  - {v}" for v in missing)
             print(
@@ -255,13 +254,95 @@ class Config:
         return accounts
 
     @classmethod
-    def signal_chat_id(cls) -> int | None:
-        """Channel the user session reads trade calls from."""
-        return (
-            parse_chat_id(os.getenv("TELEGRAM_SIGNAL_CHAT_ID"))
-            or parse_chat_id(os.getenv("TELEGRAM_TARGET_CHAT_ID"))
-            or (cls.TARGET_CHAT_ID if isinstance(cls.TARGET_CHAT_ID, int) else None)
+    def signal_channels(cls) -> list[SignalChannel]:
+        """Signal channels in list order. A ``:disabled`` entry is stored but not read."""
+        return parse_signal_channels(os.getenv("TELEGRAM_SIGNAL_CHAT_IDS"))
+
+    @classmethod
+    def enabled_signal_chat_ids(cls) -> list[int]:
+        return [channel.chat_id for channel in cls.signal_channels() if channel.enabled]
+
+    @classmethod
+    def is_enabled_signal_chat(cls, chat_id) -> bool:
+        parsed = parse_chat_id(chat_id)
+        return parsed is not None and parsed in cls.enabled_signal_chat_ids()
+
+    @classmethod
+    def set_signal_channels(cls, channels) -> str:
+        """Replace the signal-channel list in memory, .env, and telegram_chats.json."""
+        cleaned = parse_signal_channels(channels)
+        if not cleaned:
+            raise ValueError("At least one signal channel is required.")
+        formatted = format_signal_channels(cleaned)
+        os.environ["TELEGRAM_SIGNAL_CHAT_IDS"] = formatted
+        os.environ.pop("TELEGRAM_SIGNAL_CHAT_ID", None)
+        os.environ.pop("TELEGRAM_TARGET_CHAT_ID", None)
+
+        env_written = False
+        env_path = dotenv_path()
+        if env_path.exists():
+            update_env_var("TELEGRAM_SIGNAL_CHAT_IDS", formatted, env_path)
+            remove_env_var("TELEGRAM_SIGNAL_CHAT_ID", env_path)
+            remove_env_var("TELEGRAM_TARGET_CHAT_ID", env_path)
+            env_written = True
+
+        file_path = save_telegram_chats(
+            signal_channels=cleaned,
+            alerts_chat_id=cls.alerts_chat_id(),
+            command_chat_id=cls.command_chat_id(),
+            db_path=os.getenv("DB_PATH") or cls.DB_PATH,
         )
+        if env_written:
+            return f"Saved to {env_path.name} and {file_path.name}. Applies immediately and on restart."
+        return f"Saved to {file_path.name}. Applies immediately and on restart."
+
+    @classmethod
+    def add_signal_channel(cls, chat_id: int) -> str:
+        parsed = parse_chat_id(chat_id)
+        if parsed is None:
+            raise ValueError("Chat id must be a non-zero integer.")
+        channels: list[SignalChannel] = []
+        found = False
+        for channel in cls.signal_channels():
+            if channel.chat_id == parsed:
+                channels.append(SignalChannel(parsed, True))
+                found = True
+            else:
+                channels.append(channel)
+        if not found:
+            channels.append(SignalChannel(parsed, True))
+        note = cls.set_signal_channels(channels)
+        return f"Signal channel {parsed} enabled.\n{note}"
+
+    @classmethod
+    def remove_signal_channel(cls, chat_id: int) -> str:
+        parsed = parse_chat_id(chat_id)
+        if parsed is None:
+            raise ValueError("Chat id must be a non-zero integer.")
+        channels = [channel for channel in cls.signal_channels() if channel.chat_id != parsed]
+        if len(channels) == len(cls.signal_channels()):
+            raise ValueError(f"Signal channel {parsed} is not in the list.")
+        note = cls.set_signal_channels(channels)
+        return f"Signal channel {parsed} removed.\n{note}"
+
+    @classmethod
+    def set_signal_channel_enabled(cls, chat_id: int, enabled: bool) -> str:
+        parsed = parse_chat_id(chat_id)
+        if parsed is None:
+            raise ValueError("Chat id must be a non-zero integer.")
+        channels: list[SignalChannel] = []
+        found = False
+        for channel in cls.signal_channels():
+            if channel.chat_id == parsed:
+                channels.append(SignalChannel(parsed, bool(enabled)))
+                found = True
+            else:
+                channels.append(channel)
+        if not found:
+            raise ValueError(f"Signal channel {parsed} is not in the list.")
+        note = cls.set_signal_channels(channels)
+        state = "enabled" if enabled else "disabled"
+        return f"Signal channel {parsed} {state}.\n{note}"
 
     @classmethod
     def alerts_chat_id(cls) -> int | None:
@@ -290,8 +371,7 @@ class Config:
         if parsed is None:
             raise ValueError("Chat id must be a non-zero integer.")
         if role_key == "signal":
-            keys = ("TELEGRAM_SIGNAL_CHAT_ID", "TELEGRAM_TARGET_CHAT_ID")
-            cls.TARGET_CHAT_ID = parsed
+            raise ValueError("Use add_signal_channel, remove_signal_channel, or set_signal_channel_enabled.")
         elif role_key == "alerts":
             keys = ("TELEGRAM_ALERTS_CHAT_ID",)
         elif role_key in ("commands", "command"):
@@ -310,7 +390,7 @@ class Config:
             env_written = True
 
         file_path = save_telegram_chats(
-            signal_chat_id=cls.signal_chat_id(),
+            signal_channels=cls.signal_channels(),
             alerts_chat_id=cls.alerts_chat_id(),
             command_chat_id=cls.command_chat_id(),
             db_path=os.getenv("DB_PATH") or cls.DB_PATH,
@@ -398,9 +478,4 @@ Config.STOCK_ORDER_LOTS_COUNT = _lots_count_from_env(
     "STOCK_ORDER_LOTS_COUNT", Config.STOCK_ORDER_LOTS_COUNT
 )
 load_telegram_chat_overrides(Config.DB_PATH)
-_signal_after_file = parse_chat_id(os.getenv("TELEGRAM_SIGNAL_CHAT_ID")) or parse_chat_id(
-    os.getenv("TELEGRAM_TARGET_CHAT_ID")
-)
-if _signal_after_file is not None:
-    Config.TARGET_CHAT_ID = _signal_after_file
 

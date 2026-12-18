@@ -129,6 +129,12 @@ class MultiAccountExecutionManager:
             "Applies immediately to risk-based sizing for new entries."
         )
 
+    def channel_has_open_or_pending(self, channel_id: int) -> bool:
+        return any(
+            rt.trader.channel_has_open_or_pending(channel_id)
+            for rt in self._runtimes.values()
+        )
+
     def process_signal(self, signal, *, signal_id: str = "") -> dict[str, str]:
         """
         Fan-out one parsed signal to all enabled account state engines.

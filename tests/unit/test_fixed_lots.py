@@ -10,7 +10,7 @@ from pathlib import Path
 
 os.environ.setdefault("TELEGRAM_API_ID", "1")
 os.environ.setdefault("TELEGRAM_API_HASH", "x")
-os.environ.setdefault("TELEGRAM_TARGET_CHAT_ID", "-100123")
+os.environ.setdefault("TELEGRAM_SIGNAL_CHAT_IDS", "-100123")
 os.environ.setdefault("TELEGRAM_ADMIN_ID", "42")
 os.environ.setdefault("OPENAI_API_KEY", "x")
 

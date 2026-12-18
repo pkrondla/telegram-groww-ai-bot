@@ -10,6 +10,7 @@ import requests
 from src.core.config import Config
 from src.core import env_file
 from src.core.logger import logger
+from src.trading.execution.book_key import broker_symbol, channel_id_of, is_book_key
 from src.trading.reference.option_symbols import is_index_fno
 from src.integrations.ai.assistant import Assistant
 from src.trading.execution.multi_account_manager import MultiAccountExecutionManager
@@ -52,7 +53,8 @@ def is_foreign_bot_private_chat(
     is_channel: bool,
     own_bot_user_id: int | None,
     admin_id,
-    target_chat_id,
+    target_chat_id=None,
+    signal_chat_ids=None,
     chat_is_bot: bool | None = None,
 ) -> bool:
     """True when Telethon saw a DM that is not our Groww bot / admin / signal chat.
@@ -73,7 +75,10 @@ def is_foreign_bot_private_chat(
         except (TypeError, ValueError):
             return None
 
-    if _as_int(target_chat_id) == peer:
+    watched = list(signal_chat_ids or [])
+    if target_chat_id is not None:
+        watched.append(target_chat_id)
+    if any(_as_int(chat) == peer for chat in watched):
         return False
     if _as_int(admin_id) == peer:
         return False
@@ -205,18 +210,10 @@ class BotListener:
         self.assistant = Assistant()
         self.multi_account = MultiAccountExecutionManager(Config.groww_accounts())
         self.notifier = Notifier()
-        self._pending_size_override_mode = ""
-        self._pending_size_override_reason = ""
-        self._pending_size_override_scope = "ALL"
-        self._pending_size_override_until_ts = 0.0
+        self._pending_size_override: dict[int, tuple[str, str, str, float]] = {}
         self._groww_ready_last_state: dict[str, bool] = {}
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
-
-    @property
-    def target_chat_id(self):
-        """Signal channel. Read live so CHANNEL SIGNAL applies without a restart."""
-        return Config.signal_chat_id()
 
     @staticmethod
     def _parse_hhmm_ist(raw: str) -> tuple[int, int] | None:
@@ -646,8 +643,17 @@ class BotListener:
             return f"investment_set:{m_invest_one.group(1)}:{m_invest_one.group(2)}"
         if t in ("CHANNELS", "CHANNEL", "CHATS"):
             return "channels_status"
+        m_signal_action = re.fullmatch(
+            r"CHANNEL\s+SIGNAL\s+(ADD|REMOVE|DISABLE|ENABLE)\s+(-?\d+)",
+            t,
+        )
+        if m_signal_action:
+            return f"channel_signal_{m_signal_action.group(1).lower()}:{m_signal_action.group(2)}"
+        m_signal_add = re.fullmatch(r"CHANNEL\s+SIGNAL\s+(-?\d+)", t)
+        if m_signal_add:
+            return f"channel_signal_add:{m_signal_add.group(1)}"
         m_channel = re.fullmatch(
-            r"CHANNEL\s+(SIGNAL|ALERTS|ALERT|COMMANDS|COMMAND)\s+(-?\d+)",
+            r"CHANNEL\s+(ALERTS|ALERT|COMMANDS|COMMAND)\s+(-?\d+)",
             t,
         )
         if m_channel:
@@ -677,8 +683,10 @@ class BotListener:
             entry = data.get("entry_avg_price", data.get("entry_price", "-"))
             sl = data.get("sl_true", data.get("stop_loss", "-"))
             tgt = data.get("target", "-")
+            label = broker_symbol(symbol) if is_book_key(symbol) else str(symbol)
+            channel_note = f" | ch={channel_id_of(symbol)}" if is_book_key(symbol) else ""
             lines.append(
-                f"- {symbol} | {side} | qty={qty} | entry={entry} | sl={sl} | tgt={tgt}"
+                f"- {label}{channel_note} | {side} | qty={qty} | entry={entry} | sl={sl} | tgt={tgt}"
             )
         return "\n".join(lines)
 
@@ -728,22 +736,33 @@ class BotListener:
 
     @staticmethod
     def _channels_status_text(note: str = "") -> str:
-        signal_id = Config.signal_chat_id()
         alerts_id = Config.alerts_chat_id()
         command_id = Config.command_chat_id()
         lines = [
             "Telegram chats",
-            f"Signal: {signal_id}",
-            f"Alerts: {alerts_id}",
-            f"Commands: {command_id}",
-            f"Admin user: {Config.ADMIN_ID}",
+            "Signal channels:",
         ]
-        if same_chat_id(signal_id, alerts_id):
-            lines.append("Signal and alerts use the same channel.")
-        lines.append("")
-        lines.append("CHANNEL SIGNAL <id>")
-        lines.append("CHANNEL ALERTS <id>")
-        lines.append("CHANNEL COMMANDS <id>")
+        channels = Config.signal_channels()
+        if not channels:
+            lines.append("- (none)")
+        for channel in channels:
+            state = "enabled" if channel.enabled else "disabled"
+            lines.append(f"- {channel.chat_id} ({state})")
+        lines.extend(
+            [
+                f"Alerts: {alerts_id}",
+                f"Commands: {command_id}",
+                f"Admin user: {Config.ADMIN_ID}",
+                "",
+                "CHANNEL SIGNAL ADD <id>",
+                "CHANNEL SIGNAL REMOVE <id>",
+                "CHANNEL SIGNAL DISABLE <id>",
+                "CHANNEL SIGNAL ENABLE <id>",
+                "CHANNEL SIGNAL <id> adds and enables that channel",
+                "CHANNEL ALERTS <id>",
+                "CHANNEL COMMANDS <id>",
+            ]
+        )
         lines.append("Commands are accepted only from the admin user in the command chat.")
         lines.append("Command replies go to the alerts channel and the command chat.")
         if note:
@@ -793,6 +812,38 @@ class BotListener:
     async def _handle_override(self, command: str):
         if command == "channels_status":
             await self.notifier.send(self._channels_status_text())
+            return
+        if command.startswith("channel_signal_"):
+            kind, _, raw_id = command.partition(":")
+            action = kind.removeprefix("channel_signal_")
+            try:
+                chat_id = int(raw_id.strip())
+            except ValueError:
+                await self.notifier.send("Invalid channel command.")
+                return
+            try:
+                if action == "remove" and self.multi_account.channel_has_open_or_pending(chat_id):
+                    await self.notifier.send(
+                        f"Channel {chat_id} still has an open or pending trade. "
+                        "Disable it, or remove it after those close."
+                    )
+                    return
+                if action in ("add",):
+                    note = Config.add_signal_channel(chat_id)
+                elif action == "remove":
+                    note = Config.remove_signal_channel(chat_id)
+                elif action == "disable":
+                    note = Config.set_signal_channel_enabled(chat_id, False)
+                elif action == "enable":
+                    note = Config.set_signal_channel_enabled(chat_id, True)
+                else:
+                    await self.notifier.send("Invalid channel command.")
+                    return
+            except ValueError as e:
+                await self.notifier.send(f"Channel update failed: {e}")
+                return
+            await self.notifier.send(self._channels_status_text(note))
+            logger.info(f"[STAGE 1] Signal channel {action} {chat_id}")
             return
         if command.startswith("channel_set:"):
             parts = command.split(":", 2)
@@ -1164,12 +1215,15 @@ class BotListener:
                 "Bot Command Help\n\n"
                 "Admin override commands\n"
                 "- HELP — show this help\n"
-                "- CHANNELS — show signal, alerts, and command chat ids\n"
-                "- CHANNEL SIGNAL <id> — channel to read trade calls from\n"
+                "- CHANNELS — show signal channels, alerts, and the command chat\n"
+                "- CHANNEL SIGNAL ADD <id> — read trade calls from this channel\n"
+                "- CHANNEL SIGNAL <id> — same as ADD\n"
+                "- CHANNEL SIGNAL REMOVE <id> — drop a channel with no open or pending trade\n"
+                "- CHANNEL SIGNAL DISABLE <id> — stop reading it; open trades stay\n"
+                "- CHANNEL SIGNAL ENABLE <id> — read it again\n"
                 "- CHANNEL ALERTS <id> — channel for every bot alert (admin bot must be an admin)\n"
                 "- CHANNEL COMMANDS <id> — chat where the admin bot accepts commands\n"
                 "- Command replies go to the alerts channel and the command chat\n"
-                "- Use the same id for SIGNAL and ALERTS to use one channel for both\n"
                 "- STATUS — bot state, dry-run, active/pending counts\n"
                 "- TRADES — list all active trades\n"
                 "- EXIT <TRADING_SYMBOL> — close one active trade\n"
@@ -1284,7 +1338,7 @@ class BotListener:
             is_channel=bool(getattr(event, "is_channel", False)),
             own_bot_user_id=bot_user_id_from_token(Config.BOT_TOKEN),
             admin_id=Config.ADMIN_ID,
-            target_chat_id=self.target_chat_id,
+            signal_chat_ids=[channel.chat_id for channel in Config.signal_channels()],
             chat_is_bot=getattr(getattr(event, "chat", None), "bot", None),
         ):
             logger.debug(
@@ -1293,7 +1347,7 @@ class BotListener:
             )
             return
 
-        is_target_chat = same_chat_id(event.chat_id, self.target_chat_id)
+        is_target_chat = Config.is_enabled_signal_chat(event.chat_id)
         is_admin_sender = same_chat_id(sender_id, Config.ADMIN_ID) or same_chat_id(
             event.chat_id, Config.ADMIN_ID
         )
@@ -1327,7 +1381,7 @@ class BotListener:
         # Command chat is the signal channel: the bot executes the command.
         if (
             bot_commands
-            and same_chat_id(self.target_chat_id, Config.command_chat_id())
+            and same_chat_id(event.chat_id, Config.command_chat_id())
             and same_chat_id(sender_id, Config.ADMIN_ID)
             and self._parse_override(child_text)
         ):
@@ -1335,7 +1389,7 @@ class BotListener:
 
         # Forward signal text to the alerts channel. Skip when both ids match,
         # otherwise the copy would be posted back into the source channel.
-        if should_forward_signal_message(self.target_chat_id, Config.alerts_chat_id()):
+        if should_forward_signal_message(event.chat_id, Config.alerts_chat_id()):
             try:
                 await self.notifier.send_channel_echo(child_text)
             except Exception as e:
@@ -1348,14 +1402,14 @@ class BotListener:
         raw_text = f"[CONTEXT: {parent_text}] {child_text}" if is_reply else child_text
         advisory_mode, advisory_reason, advisory_scope = self._detect_size_override_advisory(child_text)
         if advisory_mode:
-            self._pending_size_override_mode = advisory_mode
-            self._pending_size_override_reason = advisory_reason
-            self._pending_size_override_scope = advisory_scope
-            self._pending_size_override_until_ts = (
-                datetime.datetime.now().timestamp() + int(Config.SIZE_ADVISORY_TTL_SEC)
+            self._pending_size_override[int(event.chat_id)] = (
+                advisory_mode,
+                advisory_reason,
+                advisory_scope,
+                datetime.datetime.now().timestamp() + int(Config.SIZE_ADVISORY_TTL_SEC),
             )
             logger.info(
-                f"[STAGE 1] Size advisory armed for next signal: mode={advisory_mode} "
+                f"[STAGE 1] Size advisory armed for channel {event.chat_id}: mode={advisory_mode} "
                 f"scope={advisory_scope} reason={advisory_reason}"
             )
         logger.info("─" * 60)
@@ -1393,23 +1447,23 @@ class BotListener:
                 signal.size_override_mode = ""
                 signal.size_override_reason = ""
 
-        if self._pending_size_override_mode and datetime.datetime.now().timestamp() <= self._pending_size_override_until_ts:
-            if (not signal.size_override_mode) and self._scope_matches_trade(self._pending_size_override_scope, signal_scope):
-                signal.size_override_mode = self._pending_size_override_mode
-                signal.size_override_reason = self._pending_size_override_reason
+        pending_override = self._pending_size_override.get(int(event.chat_id))
+        if pending_override and datetime.datetime.now().timestamp() <= pending_override[3]:
+            pending_mode, pending_reason, pending_scope, _until = pending_override
+            if (not signal.size_override_mode) and self._scope_matches_trade(pending_scope, signal_scope):
+                signal.size_override_mode = pending_mode
+                signal.size_override_reason = pending_reason
                 logger.info(
                     f"[STAGE 2] Applied pending size override: {signal.size_override_mode} "
-                    f"(scope={self._pending_size_override_scope}, reason={signal.size_override_reason})"
+                    f"(channel={event.chat_id}, scope={pending_scope}, reason={signal.size_override_reason})"
                 )
-                self._pending_size_override_mode = ""
-                self._pending_size_override_reason = ""
-                self._pending_size_override_scope = "ALL"
-                self._pending_size_override_until_ts = 0.0
-            elif not self._scope_matches_trade(self._pending_size_override_scope, signal_scope):
+                self._pending_size_override.pop(int(event.chat_id), None)
+            elif not self._scope_matches_trade(pending_scope, signal_scope):
                 logger.info(
                     f"[STAGE 2] Pending size override not applied (scope mismatch): "
-                    f"pending_scope={self._pending_size_override_scope} trade_scope={signal_scope}"
+                    f"pending_scope={pending_scope} trade_scope={signal_scope}"
                 )
+        signal.signal_channel_id = int(event.chat_id)
 
         if signal.is_spread:
             symbol_summary = ", ".join(f"{l.action} {l.trading_symbol}" for l in signal.legs)
@@ -1636,31 +1690,32 @@ class BotListener:
         traders = [rt.trader for rt in self.multi_account.runtimes().values()]
         symbol_manager.refresh(traders=traders)
 
-        signal_id = self.target_chat_id
         alerts_id = Config.alerts_chat_id()
         command_id = Config.command_chat_id()
-        target_name = str(signal_id)
-        try:
-            target_entity = await self.client.get_entity(signal_id)
-            target_name = getattr(target_entity, "title", None) or target_name
-        except Exception as e:
-            logger.warning(f"Signal channel lookup failed for {signal_id}: {e}")
+        signal_lines = []
+        for channel in Config.signal_channels():
+            state = "enabled" if channel.enabled else "disabled"
+            title = str(channel.chat_id)
+            if channel.enabled:
+                try:
+                    entity = await self.client.get_entity(channel.chat_id)
+                    title = getattr(entity, "title", None) or title
+                except Exception as e:
+                    logger.warning(f"Signal channel lookup failed for {channel.chat_id}: {e}")
+            signal_lines.append(f"{title} ({channel.chat_id}, {state})")
+            logger.info(f"📡 SIGNAL CHANNEL: {title} ({channel.chat_id}, {state})")
         try:
             me = await self.client.get_me()
             logger.info(f"Connected to Telegram as: {getattr(me, 'first_name', '')}")
         except Exception as e:
             logger.warning(f"Telegram identity lookup failed: {e}")
-        logger.info(f"📡 SIGNAL CHANNEL: {target_name} ({signal_id})")
         logger.info(f"🔔 ALERTS CHANNEL: {alerts_id}")
         logger.info(f"🤖 COMMAND CHAT: {command_id} (admin user {Config.ADMIN_ID})")
-        same_note = ""
-        if same_chat_id(signal_id, alerts_id):
-            same_note = "\nSignal and alerts use the same channel."
         startup_detail = (
-            f"Signals: {target_name} ({signal_id})\n"
-            f"Alerts: {alerts_id}\n"
-            f"Commands: {command_id}"
-            f"{same_note}\n\n"
+            "Signals:\n"
+            + "\n".join(f"- {line}" for line in signal_lines)
+            + f"\nAlerts: {alerts_id}\n"
+            f"Commands: {command_id}\n\n"
             f"{_startup_command_reference()}"
         )
         try:

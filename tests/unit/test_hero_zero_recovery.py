@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("TELEGRAM_API_ID", "1")
 os.environ.setdefault("TELEGRAM_API_HASH", "x")
-os.environ.setdefault("TELEGRAM_TARGET_CHAT_ID", "1")
+os.environ.setdefault("TELEGRAM_SIGNAL_CHAT_IDS", "1")
 os.environ.setdefault("TELEGRAM_ADMIN_ID", "1")
 os.environ.setdefault("OPENAI_API_KEY", "x")
 

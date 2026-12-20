@@ -103,6 +103,60 @@ def update_account_capital_in_json(
     return json.dumps(data, separators=(",", ":")), changed
 
 
+def update_account_enabled_in_json(
+    raw_json: str,
+    account_id: str,
+    enabled: bool,
+) -> tuple[str, str]:
+    """Return compact JSON and the canonical account_id that was updated."""
+    data = json.loads(str(raw_json or "").strip())
+    if not isinstance(data, list):
+        raise ValueError("GROWW_ACCOUNTS_JSON must be a JSON array.")
+
+    target = str(account_id or "").strip().lower()
+    if not target:
+        raise ValueError("account_id is required.")
+
+    matched_id = ""
+    enabled_count = 0
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("account_id") or "").strip()
+        if not aid:
+            continue
+        currently_enabled = item.get("enabled", True)
+        if isinstance(currently_enabled, str):
+            currently_enabled = currently_enabled.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            currently_enabled = bool(currently_enabled)
+        if currently_enabled:
+            enabled_count += 1
+        if aid.lower() == target:
+            matched_id = aid
+
+    if not matched_id:
+        raise ValueError(f"Unknown account_id '{account_id}'.")
+
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("account_id") or "").strip()
+        if aid.lower() != target:
+            continue
+        currently_enabled = item.get("enabled", True)
+        if isinstance(currently_enabled, str):
+            currently_enabled = currently_enabled.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            currently_enabled = bool(currently_enabled)
+        if currently_enabled and not enabled and enabled_count <= 1:
+            raise ValueError("Cannot disable the last enabled Groww account.")
+        item["enabled"] = bool(enabled)
+        break
+
+    return json.dumps(data, separators=(",", ":")), matched_id
+
+
 def persist_env_bool(key: str, value: bool, path: Path | None = None) -> bool:
     """
     Update a boolean env var in os.environ and in .env when that file exists.
@@ -365,3 +419,25 @@ def persist_account_capital(
         env_file_written = True
 
     return new_json, changed, env_file_written
+
+
+def persist_account_enabled(
+    raw_json: str,
+    account_id: str,
+    enabled: bool,
+) -> tuple[str, str, bool]:
+    """
+    Update enabled in GROWW_ACCOUNTS_JSON, os.environ, and .env when available.
+
+    Returns (new_json, canonical_account_id, env_file_written).
+    """
+    new_json, matched_id = update_account_enabled_in_json(raw_json, account_id, enabled)
+    os.environ["GROWW_ACCOUNTS_JSON"] = new_json
+
+    env_file_written = False
+    env_path = dotenv_path()
+    if env_path.exists():
+        update_env_var("GROWW_ACCOUNTS_JSON", new_json, env_path)
+        env_file_written = True
+
+    return new_json, matched_id, env_file_written

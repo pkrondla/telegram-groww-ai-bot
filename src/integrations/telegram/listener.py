@@ -257,7 +257,7 @@ class BotListener:
                     continue
                 if not self._is_broker_window_open_ist():
                     continue
-                for account_id, rt in self.multi_account.runtimes().items():
+                for account_id, rt in self.multi_account.enabled_runtimes().items():
                     pending_items = await asyncio.to_thread(rt.trader._load_pending)
                     pending_count = len(pending_items)
                     if pending_count:
@@ -629,6 +629,15 @@ class BotListener:
             "CAPITAL STATUS",
         ):
             return "investment_status"
+        if t in ("ACCOUNTS", "ACCOUNT", "ACCOUNT STATUS", "GROWW ACCOUNTS"):
+            return "accounts_status"
+        m_account_toggle = re.fullmatch(
+            r"(?:ACCOUNT|ACCOUNTS|GROWW ACCOUNT)\s+(ENABLE|DISABLE|ON|OFF)\s+([A-Z0-9_-]+)",
+            t,
+        )
+        if m_account_toggle:
+            enabled = m_account_toggle.group(1) in ("ENABLE", "ON")
+            return f"account_{'enable' if enabled else 'disable'}:{m_account_toggle.group(2)}"
         m_invest_all = re.fullmatch(
             r"(?:INVESTMENT|CAPITAL|ACCOUNT CAPITAL)\s+(\d+(?:\.\d+)?)",
             t,
@@ -789,7 +798,7 @@ class BotListener:
         )
         extra_parts: list[str] = []
         if index is False or stock is False:
-            for account_id, rt in self.multi_account.runtimes().items():
+            for account_id, rt in self.multi_account.enabled_runtimes().items():
                 msgs = await asyncio.to_thread(rt.trader.process_pending_queue)
                 if msgs:
                     extra_parts.append(f"[{account_id}]\n" + "\n".join(msgs))
@@ -886,18 +895,44 @@ class BotListener:
                 f"Index F&O: {index_fno}",
                 f"Stock F&O: {stock_fno}",
             ]
-            for account_id, rt in self.multi_account.runtimes().items():
+            loaded = self.multi_account.runtimes()
+            for account_id, rt in loaded.items():
                 active = rt.trader._load_active_trades()
                 pending = rt.trader._load_pending()
                 pending_mgmt = rt.trader._load_pending_management()
                 dry = "ON" if not rt.trader.execute_orders else "OFF"
+                enabled = "ON" if rt.config.enabled else "OFF"
                 lines.append(
-                    f"[{account_id}] DryRun={dry} Active={len(active)} Pending={len(pending)} MgmtPending={len(pending_mgmt)}"
+                    f"[{account_id}] Enabled={enabled} DryRun={dry} Active={len(active)} Pending={len(pending)} MgmtPending={len(pending_mgmt)}"
+                )
+            for acc in self.multi_account.configured_accounts():
+                if acc.account_id in loaded:
+                    continue
+                lines.append(
+                    f"[{acc.account_id}] Enabled=OFF DryRun=n/a Active=0 Pending=0 MgmtPending=0"
                 )
             detail = "\n".join(lines)
             await self.notifier.send_status(self.multi_account.status_summary(), detail)
         elif command == "investment_status":
             await self.notifier.send(self.multi_account.investment_summary())
+        elif command == "accounts_status":
+            await self.notifier.send(self.multi_account.accounts_summary())
+        elif command.startswith("account_enable:") or command.startswith("account_disable:"):
+            account_id = command.split(":", 1)[1].strip()
+            enabled = command.startswith("account_enable:")
+            try:
+                msg = await asyncio.to_thread(
+                    self.multi_account.set_account_enabled, account_id, enabled
+                )
+            except ValueError as e:
+                await self.notifier.send(f"Account update failed: {e}")
+                return
+            await self.notifier.send(msg)
+            logger.info(
+                "[STAGE 1] Admin %s account [%s]",
+                "enabled" if enabled else "disabled",
+                account_id,
+            )
         elif command.startswith("investment_set_all:"):
             try:
                 amount = float(command.split(":", 1)[1])
@@ -1247,6 +1282,9 @@ class BotListener:
                 "- INVESTMENT / CAPITAL — show per-account capital (account_capital_inr)\n"
                 "- INVESTMENT <AMOUNT> — set capital for all accounts (updates .env when present)\n"
                 "- INVESTMENT <ACCOUNT_ID> <AMOUNT> — set capital for one account\n"
+                "- ACCOUNTS — show Groww accounts and whether each is enabled\n"
+                "- ACCOUNT ENABLE <ACCOUNT_ID> — start trading new signals on this account\n"
+                "- ACCOUNT DISABLE <ACCOUNT_ID> — skip new entries; open trades stay managed\n"
                 "- SIZING — show sizing modes and fixed lot counts\n"
                 "- SIZING INDEX FIXED|RISK — set index sizing mode (until restart)\n"
                 "- SIZING STOCK FIXED|RISK — set stock sizing mode (until restart)\n"

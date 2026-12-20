@@ -245,6 +245,13 @@ When two or more accounts are enabled, each object also needs a unique
 registered on that Groww account). The bot binds that account's Groww calls to
 `source_ip` so Groww sees `static_ip`.
 
+Admin commands `ACCOUNT ENABLE <ACCOUNT_ID>` and `ACCOUNT DISABLE <ACCOUNT_ID>`
+update `enabled` in the running process and in `.env` when that file exists.
+Disable skips new entries and still manages open trades. At least one account
+must stay enabled. A later CD deploy rewrites `.env` from `GROWW_ACCOUNTS_JSON`,
+so persist the same `enabled` values in the GitHub variable if they should
+survive a redeploy.
+
 - `api_key` is the TOTP token; `totp_secret` is the base32 secret Groww shows once.
 - The old `api_key` + `api_secret` login is no longer supported; the bot refuses to start
   if an enabled account still has `api_secret` without `totp_secret`.

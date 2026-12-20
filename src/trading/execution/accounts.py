@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.trading.execution.groww_egress import normalize_ipv4
+
 
 @dataclass
 class AccountConfig:
@@ -19,6 +21,10 @@ class AccountConfig:
     totp_secret: str = ""
     dry_run: bool | None = None
     account_capital_inr: float = 0.0
+    # Private IPv4 on the bot host NIC. Groww calls for this account bind to it.
+    source_ip: str = ""
+    # Public Elastic IP registered on this Groww account. Must match egress from source_ip.
+    static_ip: str = ""
 
     @property
     def safe_name(self) -> str:
@@ -80,6 +86,15 @@ def parse_accounts_json(raw: str) -> list[AccountConfig]:
             cap = 0.0
         enabled = _to_bool(item.get("enabled"), True)
         totp_secret = normalize_totp_secret(item.get("totp_secret"))
+        try:
+            source_ip = normalize_ipv4(item.get("source_ip"), field_name="source_ip")
+            static_ip = normalize_ipv4(item.get("static_ip"), field_name="static_ip")
+        except ValueError as exc:
+            raise ValueError(f"Account '{account_id}': {exc}") from exc
+        if bool(source_ip) != bool(static_ip):
+            raise ValueError(
+                f"Account '{account_id}' must set both source_ip and static_ip, or neither."
+            )
         if enabled:
             if str(item.get("api_secret") or "").strip() and not totp_secret:
                 raise ValueError(
@@ -105,6 +120,40 @@ def parse_accounts_json(raw: str) -> list[AccountConfig]:
                     else None
                 ),
                 account_capital_inr=max(0.0, cap),
+                source_ip=source_ip,
+                static_ip=static_ip,
             )
         )
+    validate_account_egress(out)
     return out
+
+
+def validate_account_egress(accounts: list[AccountConfig]) -> None:
+    """Require unique per-account IPs when more than one account is enabled."""
+    enabled = [a for a in accounts if a.enabled]
+    require_ips = len(enabled) > 1
+    seen_source: dict[str, str] = {}
+    seen_static: dict[str, str] = {}
+    for acc in enabled:
+        if require_ips and (not acc.source_ip or not acc.static_ip):
+            raise ValueError(
+                f"Account '{acc.account_id}' needs source_ip (EC2 private IPv4) and "
+                "static_ip (Groww-registered Elastic IP) when multiple Groww accounts "
+                "are enabled. Each non-family account must use its own public IP."
+            )
+        if acc.source_ip:
+            owner = seen_source.get(acc.source_ip)
+            if owner:
+                raise ValueError(
+                    f"Duplicate source_ip '{acc.source_ip}' on accounts '{owner}' and "
+                    f"'{acc.account_id}'."
+                )
+            seen_source[acc.source_ip] = acc.account_id
+        if acc.static_ip:
+            owner = seen_static.get(acc.static_ip)
+            if owner:
+                raise ValueError(
+                    f"Duplicate static_ip '{acc.static_ip}' on accounts '{owner}' and "
+                    f"'{acc.account_id}'."
+                )
+            seen_static[acc.static_ip] = acc.account_id

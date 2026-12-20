@@ -240,6 +240,11 @@ that page (under the *Generate API key* dropdown), then store:
   "api_key":"<TOTP token>","totp_secret":"<TOTP secret>","account_capital_inr":500000}]
 ```
 
+When two or more accounts are enabled, each object also needs a unique
+`source_ip` (private IPv4 on the bot host) and `static_ip` (the Elastic IP
+registered on that Groww account). The bot binds that account's Groww calls to
+`source_ip` so Groww sees `static_ip`.
+
 - `api_key` is the TOTP token; `totp_secret` is the base32 secret Groww shows once.
 - The old `api_key` + `api_secret` login is no longer supported; the bot refuses to start
   if an enabled account still has `api_secret` without `totp_secret`.

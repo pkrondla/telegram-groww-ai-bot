@@ -35,6 +35,8 @@ class MultiAccountExecutionManager:
                 api_key=acc.api_key,
                 totp_secret=acc.totp_secret,
                 account_capital_inr=acc.account_capital_inr,
+                source_ip=acc.source_ip,
+                static_ip=acc.static_ip,
             )
             self._runtimes[acc.account_id] = AccountRuntime(
                 config=acc,

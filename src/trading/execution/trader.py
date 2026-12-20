@@ -24,6 +24,11 @@ from src.trading.reference.option_symbols import (
     parse_expiry_date_field,
     weekly_token_to_month,
 )
+from src.trading.execution.groww_egress import (
+    bind_groww_client,
+    groww_egress,
+    verify_account_egress,
+)
 
 class Trader:
     """
@@ -59,6 +64,8 @@ class Trader:
         api_key: str | None = None,
         totp_secret: str | None = None,
         account_capital_inr: float = 0.0,
+        source_ip: str | None = None,
+        static_ip: str | None = None,
     ):
         self.account_id = str(account_id or "").strip()
         if not self.account_id:
@@ -66,6 +73,10 @@ class Trader:
         self.account_name = str(account_name or self.account_id)
         self._api_key_override = str(api_key or "")
         self._totp_secret_override = str(totp_secret or "")
+        self.source_ip = str(source_ip or "").strip()
+        self.static_ip = str(static_ip or "").strip()
+        self._egress_ok = not bool(self.source_ip)
+        self._egress_verified_mono: float | None = None
         # Access-token lifecycle (Groww tokens expire daily at 06:00 IST).
         self._token_lock = threading.RLock()
         self._token_issued_at = None  # tz-aware datetime (IST) of the last successful login
@@ -165,7 +176,8 @@ class Trader:
             step = int(time.time() // self._TOTP_STEP_SEC)
         self._last_totp_step = step
         code = pyotp.TOTP(totp_secret).now()
-        return GrowwAPI.get_access_token(api_key=api_key, totp=code)
+        with groww_egress(self.source_ip):
+            return GrowwAPI.get_access_token(api_key=api_key, totp=code)
 
     def _refresh_access_token(self, reason: str) -> bool:
         """
@@ -195,6 +207,11 @@ class Trader:
                 )
             self.client = None
             return False
+        is_refresh = self._token_issued_at is not None
+        if not self._ensure_account_egress(log_fail=log_fail):
+            if not is_refresh:
+                self.client = None
+            return False
         remaining = self._groww_token_cooldown_remaining()
         if remaining > 0:
             if log_fail:
@@ -205,7 +222,6 @@ class Trader:
                 )
             return self.client is not None
 
-        is_refresh = self._token_issued_at is not None
         now_mono = time.monotonic()
         if self._last_token_attempt_mono is not None:
             min_gap = max(30, int(getattr(Config, "GROWW_TOKEN_REFRESH_MIN_SEC", 300)))
@@ -259,7 +275,9 @@ class Trader:
 
             self._access_token = token
             self._token_issued_at = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
-            self.client = GrowwAPI(self._access_token)
+            with groww_egress(self.source_ip):
+                raw_client = GrowwAPI(self._access_token)
+            self.client = bind_groww_client(raw_client, self.source_ip)
             if log_fail:
                 if is_refresh:
                     logger.info("Groww access token refreshed for account %s.", self.account_id)
@@ -277,6 +295,42 @@ class Trader:
             if not is_refresh:
                 self.client = None
             return self.client is not None
+
+    def _ensure_account_egress(self, *, log_fail: bool = True) -> bool:
+        """Verify this account's Groww calls leave from the configured Elastic IP."""
+        if not self.source_ip:
+            self._egress_ok = True
+            return True
+        if (
+            self._egress_ok
+            and self._egress_verified_mono is not None
+            and (time.monotonic() - self._egress_verified_mono) < 60
+        ):
+            return True
+        ok, observed, error = verify_account_egress(self.source_ip, self.static_ip)
+        self._egress_ok = bool(ok)
+        if not ok:
+            self._egress_verified_mono = None
+        if ok:
+            self._egress_verified_mono = time.monotonic()
+            logger.info(
+                "Groww egress verified for account %s: source_ip=%s static_ip=%s.",
+                self.account_id,
+                self.source_ip,
+                self.static_ip,
+            )
+            return True
+        if log_fail:
+            logger.error(
+                "Groww egress check failed for account %s (source_ip=%s static_ip=%s observed=%s): %s. "
+                "Live Groww calls for this account are blocked.",
+                self.account_id,
+                self.source_ip,
+                self.static_ip,
+                observed or "n/a",
+                error,
+            )
+        return False
 
     # Limit concurrent Groww broker API calls across all threads.
     _broker_semaphore = threading.Semaphore(3)
@@ -388,18 +442,30 @@ class Trader:
             if log_fail:
                 logger.error("Groww trading access check failed: client not initialized.")
             return False
+        if self.source_ip and not self._egress_ok:
+            if log_fail:
+                logger.error(
+                    "Groww trading access check failed for account %s: egress IP is not verified.",
+                    self.account_id,
+                )
+            return False
         try:
             # Read-only trading endpoint, but guarded by the same infra controls.
             self.client.get_positions_for_user(segment="FNO")
-            logger.info("Groww trading endpoint access verified (FNO positions API).")
+            logger.info(
+                "Groww trading endpoint access verified for account %s (FNO positions API).",
+                self.account_id,
+            )
             return True
         except Exception as e:
             msg = str(e)
             if log_fail:
                 if "unregistered ip" in msg.lower():
                     logger.error(
-                        "Groww trading access denied: Request from unregistered IP address. "
-                        "Update static IP in Groww API dashboard (slot 1/slot 2) and retry."
+                        "Groww trading access denied for account %s: Request from unregistered IP address. "
+                        "Register static_ip %s on this Groww account and retry.",
+                        self.account_id,
+                        self.static_ip or "the bot host public IP",
                     )
                 else:
                     logger.error(f"Groww trading access check failed: {msg}")

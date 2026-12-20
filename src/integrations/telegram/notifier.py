@@ -24,8 +24,9 @@ class Notifier:
     - Telegram Bot API (the admin bot must be an administrator of that channel)
     - Telegram user session fallback (when no bot token, or the Bot API call fails)
 
-    Admin-command replies can also be mirrored to the command chat when that chat
-    differs from the alerts channel.
+    Admin-command replies go to the command chat and the alerts chat.
+    Regular alerts go only to the alerts chat. A signal channel receives
+    alerts only when that same id is also the alerts chat.
 
     All modules call Notifier instead of making raw HTTP/Telegram calls directly.
     """
@@ -44,7 +45,7 @@ class Notifier:
 
     @contextmanager
     def mirror_command_replies(self):
-        """While active, every send also posts to the command chat when it differs."""
+        """While active, every send is treated as an admin-command reply."""
         previous = self._mirror_to_command_chat
         self._mirror_to_command_chat = True
         try:
@@ -71,11 +72,13 @@ class Notifier:
     # ------------------------------------------------------------------
 
     async def send(self, message: str, *, parse_mode: str | None = None):
-        """Send a notification to the alerts channel (and command chat when mirroring)."""
+        """Send a notification to the alerts channel, or to command-reply chats."""
         self.remember_outgoing(message)
-        await self._deliver(Config.alerts_chat_id(), message, parse_mode=parse_mode)
         if self._mirror_to_command_chat:
-            await self._mirror_to_commands_if_needed(message, parse_mode=parse_mode)
+            for chat_id in self._command_reply_chat_ids():
+                await self._deliver(chat_id, message, parse_mode=parse_mode)
+            return
+        await self._deliver(Config.alerts_chat_id(), message, parse_mode=parse_mode)
 
     async def send_signal_result(self, action: str, symbol: str, result: str):
         """Formatted trade action result notification."""
@@ -139,12 +142,20 @@ class Notifier:
     # Internal delivery
     # ------------------------------------------------------------------
 
-    async def _mirror_to_commands_if_needed(self, message: str, *, parse_mode: str | None):
+    def _command_reply_chat_ids(self) -> list[int]:
+        """Command chat and alerts chat. The same id is posted once."""
         command_id = Config.command_chat_id()
         alerts_id = Config.alerts_chat_id()
-        if command_id is None or _same_chat_id(command_id, alerts_id):
-            return
-        await self._deliver(command_id, message, parse_mode=parse_mode)
+        destinations: list[int] = []
+        if command_id is not None:
+            destinations.append(int(command_id))
+        if alerts_id is None:
+            return destinations
+        alerts_id = int(alerts_id)
+        if any(_same_chat_id(alerts_id, chat_id) for chat_id in destinations):
+            return destinations
+        destinations.append(alerts_id)
+        return destinations
 
     async def _deliver(self, chat_id, message: str, *, parse_mode: str | None = None):
         if Config.BOT_TOKEN:

@@ -764,7 +764,10 @@ class BotListener:
             ]
         )
         lines.append("Commands are accepted only from the admin user in the command chat.")
-        lines.append("Command replies go to the alerts channel and the command chat.")
+        lines.append("Command replies go to the command chat and the alerts chat.")
+        lines.append(
+            "Signal channels receive alerts only when the same id is also the alerts chat."
+        )
         if note:
             lines.append(note)
         return "\n".join(lines)
@@ -1223,7 +1226,8 @@ class BotListener:
                 "- CHANNEL SIGNAL ENABLE <id> — read it again\n"
                 "- CHANNEL ALERTS <id> — channel for every bot alert (admin bot must be an admin)\n"
                 "- CHANNEL COMMANDS <id> — chat where the admin bot accepts commands\n"
-                "- Command replies go to the alerts channel and the command chat\n"
+                "- Command replies go to the command chat and the alerts chat\n"
+                "- Signal channels receive alerts only when the same id is also the alerts chat\n"
                 "- STATUS — bot state, dry-run, active/pending counts\n"
                 "- TRADES — list all active trades\n"
                 "- EXIT <TRADING_SYMBOL> — close one active trade\n"

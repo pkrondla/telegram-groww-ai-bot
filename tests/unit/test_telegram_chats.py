@@ -209,6 +209,7 @@ class TestCommandReplyMirror(unittest.TestCase):
         self._env = {
             key: os.environ.get(key)
             for key in (
+                "TELEGRAM_SIGNAL_CHAT_IDS",
                 "TELEGRAM_ALERTS_CHAT_ID",
                 "TELEGRAM_COMMAND_CHAT_ID",
                 "TELEGRAM_ADMIN_ID",
@@ -231,6 +232,7 @@ class TestCommandReplyMirror(unittest.TestCase):
         Config.BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 
     def test_command_reply_mirrors_when_chats_differ(self):
+        os.environ["TELEGRAM_SIGNAL_CHAT_IDS"] = str(SIGNAL)
         os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(ALERTS)
         os.environ["TELEGRAM_COMMAND_CHAT_ID"] = str(COMMANDS)
         notifier = Notifier()
@@ -248,7 +250,62 @@ class TestCommandReplyMirror(unittest.TestCase):
         import asyncio
 
         asyncio.run(run())
-        self.assertEqual(sent, [ALERTS, COMMANDS])
+        self.assertEqual(sent, [COMMANDS, ALERTS])
+
+    def test_shared_signal_and_alerts_channel_gets_command_reply(self):
+        os.environ["TELEGRAM_SIGNAL_CHAT_IDS"] = f"{SIGNAL},-100333"
+        os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(SIGNAL)
+        os.environ["TELEGRAM_COMMAND_CHAT_ID"] = str(COMMANDS)
+        notifier = Notifier()
+        sent: list[int | None] = []
+
+        async def fake_deliver(chat_id, message, *, parse_mode=None):
+            sent.append(chat_id)
+
+        notifier._deliver = fake_deliver  # type: ignore[method-assign]
+
+        async def run():
+            with notifier.mirror_command_replies():
+                await notifier.send("STATUS ok")
+
+        import asyncio
+
+        asyncio.run(run())
+        self.assertEqual(sent, [COMMANDS, SIGNAL])
+
+    def test_regular_alert_goes_only_to_alerts_chat(self):
+        os.environ["TELEGRAM_SIGNAL_CHAT_IDS"] = f"{SIGNAL},-100333"
+        os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(ALERTS)
+        os.environ["TELEGRAM_COMMAND_CHAT_ID"] = str(COMMANDS)
+        notifier = Notifier()
+        sent: list[int | None] = []
+
+        async def fake_deliver(chat_id, message, *, parse_mode=None):
+            sent.append(chat_id)
+
+        notifier._deliver = fake_deliver  # type: ignore[method-assign]
+
+        import asyncio
+
+        asyncio.run(notifier.send("BOT ACTION"))
+        self.assertEqual(sent, [ALERTS])
+
+    def test_shared_signal_and_alerts_channel_gets_regular_alert(self):
+        os.environ["TELEGRAM_SIGNAL_CHAT_IDS"] = f"{SIGNAL},-100333"
+        os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(SIGNAL)
+        os.environ["TELEGRAM_COMMAND_CHAT_ID"] = str(COMMANDS)
+        notifier = Notifier()
+        sent: list[int | None] = []
+
+        async def fake_deliver(chat_id, message, *, parse_mode=None):
+            sent.append(chat_id)
+
+        notifier._deliver = fake_deliver  # type: ignore[method-assign]
+
+        import asyncio
+
+        asyncio.run(notifier.send("BOT ACTION"))
+        self.assertEqual(sent, [SIGNAL])
 
     def test_command_reply_does_not_duplicate_same_chat(self):
         os.environ["TELEGRAM_ALERTS_CHAT_ID"] = str(ADMIN)

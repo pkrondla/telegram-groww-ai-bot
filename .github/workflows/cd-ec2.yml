@@ -360,20 +360,31 @@ jobs:
               "init env file",
           )
 
-          # Write .env line-by-line to avoid WinRM command length limits.
+          # Write .env in small chunks. WinRM EncodedCommand hits the Windows
+          # 8191-character command-line limit once GROWW_ACCOUNTS_JSON holds
+          # more than one Groww TOTP token.
+          def append_env_bytes(payload: bytes, name: str) -> None:
+              chunk_size = 600
+              for offset in range(0, len(payload), chunk_size):
+                  chunk_b64 = base64.b64encode(payload[offset:offset + chunk_size]).decode("ascii")
+                  run_ps(
+                      f"""
+                      $ErrorActionPreference = "Stop"
+                      $repo = "C:\\groww-bot"
+                      $envPath = Join-Path $repo ".env"
+                      $bytes = [System.Convert]::FromBase64String("{chunk_b64}")
+                      $stream = [System.IO.File]::Open($envPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write)
+                      try {{
+                        $stream.Write($bytes, 0, $bytes.Length)
+                      }} finally {{
+                        $stream.Close()
+                      }}
+                      """,
+                      name,
+                  )
+
           for i, line in enumerate(env_lines, start=1):
-              line_b64 = base64.b64encode((line + "\n").encode("utf-8")).decode("ascii")
-              run_ps(
-                  f"""
-                  $ErrorActionPreference = "Stop"
-                  $repo = "C:\\groww-bot"
-                  $envPath = Join-Path $repo ".env"
-                  $line = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("{line_b64}"))
-                  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-                  [System.IO.File]::AppendAllText($envPath, $line, $utf8NoBom)
-                  """,
-                  f"write env line {i}",
-              )
+              append_env_bytes((line + "\n").encode("utf-8"), f"write env line {i}")
 
           run_ps(
               f"""

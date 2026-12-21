@@ -127,12 +127,12 @@ class StateEngine:
         )
 
         with self._slice_lock(channel_id, symbol):
-            if self._has_open_slice(channel_id, symbol):
+            if self._has_open_slice(channel_id, symbol) or self._has_pending_slice(channel_id, symbol):
                 logger.info(
-                    f"[STAGE 3] DUPLICATE: {symbol} already open on channel {channel_id} — skipping."
+                    f"[STAGE 3] DUPLICATE: {symbol} already open or pending on channel {channel_id} — skipping."
                 )
                 return (
-                    f"⚠️ DUPLICATE: {symbol} already has an open position on channel {channel_id}. "
+                    f"⚠️ DUPLICATE: {symbol} already has an open or pending position on channel {channel_id}. "
                     "Signal ignored."
                 )
 
@@ -353,7 +353,15 @@ class StateEngine:
             return f"⚠️ NO ACTIVE TRADE: Could not find an open position for {symbol}."
 
         # FSM guard — validate the action is permitted for the current trade state.
-        rec = active.get(resolved) or {}
+        getter = getattr(self._trader, "_get_active_trade_record", None)
+        rec = getter(resolved) if callable(getter) else None
+        if not isinstance(rec, dict):
+            rec = active.get(resolved) or {}
+            if not rec:
+                for key, raw in (active or {}).items():
+                    if broker_symbol(key) == broker_symbol(resolved):
+                        rec = raw if isinstance(raw, dict) else {}
+                        break
         trade_state = state_from_record(rec if isinstance(rec, dict) else {})
         if not can_transition(trade_state, signal.action):
             logger.warning(
@@ -418,7 +426,7 @@ class StateEngine:
         active = self._trader._load_active_trades()
         symbols = []
         for key in active:
-            if channel_id and is_book_key(key) and channel_id_of(key) != int(channel_id):
+            if channel_id and is_book_key(key) and channel_id_of(key) not in (0, int(channel_id)):
                 continue
             symbols.append(str(key))
         if not symbols:
@@ -519,6 +527,25 @@ class StateEngine:
             return bool(has(int(channel_id or 0), symbol))
         return symbol in (self._trader._load_active_trades() or {})
 
+    def _has_pending_slice(self, channel_id: int, symbol: str) -> bool:
+        has = getattr(self._trader, "has_pending_slice", None)
+        if callable(has):
+            return bool(has(int(channel_id or 0), symbol))
+        pending = []
+        loader = getattr(self._trader, "_load_pending", None)
+        if callable(loader):
+            pending = loader() or []
+        broker = broker_symbol(symbol)
+        for item in pending:
+            if not isinstance(item, dict):
+                continue
+            item_symbol = broker_symbol(
+                item.get("trading_symbol") or (item.get("trade_data") or {}).get("trading_symbol") or ""
+            )
+            if item_symbol == broker:
+                return True
+        return False
+
     def _resolve_active_symbol(self, symbol: str) -> str | None:
         return self._trader.resolve_active_symbol(symbol)
 
@@ -530,7 +557,7 @@ class StateEngine:
             name = str(sym or "").strip()
             if not name:
                 continue
-            if channel_id and is_book_key(name) and channel_id_of(name) != int(channel_id):
+            if channel_id and is_book_key(name) and channel_id_of(name) not in (0, int(channel_id)):
                 continue
             st = state_from_record(rec if isinstance(rec, dict) else {})
             if st in (TradeState.ACTIVE, TradeState.EXITING):

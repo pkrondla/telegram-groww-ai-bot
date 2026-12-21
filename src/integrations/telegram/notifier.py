@@ -2,9 +2,24 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import contextmanager
+import time
 import requests
 from src.core.config import Config
-from src.core.logger import logger
+from src.core.logger import logger, redact_secrets
+
+
+def _telegram_post_with_retry(url: str, payload: dict, timeout: float):
+    retries = max(1, int(getattr(Config, "TELEGRAM_HTTP_RETRIES", 3) or 3))
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            return requests.post(url, data=payload, timeout=timeout)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            last_exc = exc
+            if attempt >= retries:
+                break
+            time.sleep(min(8.0, 1.5 * attempt))
+    raise last_exc
 
 
 def _same_chat_id(left, right) -> bool:
@@ -178,10 +193,10 @@ class Notifier:
             if parse_mode:
                 payload["parse_mode"] = str(parse_mode)
             resp = await asyncio.to_thread(
-                requests.post,
+                _telegram_post_with_retry,
                 url,
-                data=payload,
-                timeout=10,
+                payload,
+                10,
             )
             if resp.ok:
                 return True
@@ -193,10 +208,10 @@ class Notifier:
             # (e.g. underscores in [VOL_SL]). Retry as plain text.
             if "can't parse entities" in body.lower():
                 plain_resp = await asyncio.to_thread(
-                    requests.post,
+                    _telegram_post_with_retry,
                     url,
-                    data={"chat_id": chat_id, "text": message},
-                    timeout=10,
+                    {"chat_id": chat_id, "text": message},
+                    10,
                 )
                 if plain_resp.ok:
                     return True
@@ -206,7 +221,7 @@ class Notifier:
                 )
             return False
         except Exception as e:
-            logger.error(f"Notifier: Bot API send to {chat_id} failed: {e}")
+            logger.error(f"Notifier: Bot API send to {chat_id} failed: {redact_secrets(str(e))}")
             return False
 
     async def _send_via_session_to(self, chat_id, message: str):

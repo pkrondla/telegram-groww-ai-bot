@@ -3748,7 +3748,9 @@ class Trader:
         def allowed(key: str) -> bool:
             if not channel or not is_book_key(key):
                 return True
-            return channel_id_of(key) == channel
+            key_channel = channel_id_of(key)
+            # Channel 0 is a legacy/unbound fill; still manage it from the live signal channel.
+            return key_channel in (0, channel)
 
         names = [broker_symbol(key) for key in active if allowed(key)]
         if s in {name.upper() for name in names}:
@@ -3918,11 +3920,70 @@ class Trader:
                 self._slice_locks[key] = lock
             return lock
 
-    def _storage_key_for_new(self, symbol: str) -> str:
+    def _storage_key_for_new(self, symbol: str, trade_data: dict | None = None) -> str:
         text = str(symbol or "")
         if is_book_key(text):
             return text
-        return book_key(self.current_signal_channel(), text)
+        channel = self.current_signal_channel()
+        if not channel and isinstance(trade_data, dict):
+            try:
+                channel = int(trade_data.get("signal_channel_id") or 0)
+            except (TypeError, ValueError):
+                channel = 0
+        return book_key(channel, text)
+
+    def has_pending_slice(self, channel_id: int, symbol: str) -> bool:
+        broker = broker_symbol(symbol)
+        cid = int(channel_id or 0)
+        for item in self._load_pending():
+            if not isinstance(item, dict):
+                continue
+            item_symbol = broker_symbol(item.get("trading_symbol") or (item.get("trade_data") or {}).get("trading_symbol") or "")
+            if item_symbol != broker:
+                continue
+            try:
+                item_channel = int(item.get("signal_channel_id") or (item.get("trade_data") or {}).get("signal_channel_id") or 0)
+            except (TypeError, ValueError):
+                item_channel = 0
+            if item_channel in (0, cid) or not cid:
+                return True
+        return False
+
+    @staticmethod
+    def _is_breakout_entry(trade_data: dict | None) -> bool:
+        data = trade_data or {}
+        style = str(data.get("entry_style") or "").upper().strip()
+        if style == "BREAKOUT":
+            return True
+        blob = " ".join(
+            str(data.get(key) or "")
+            for key in ("raw_child_text", "raw_parent_text", "source_text")
+        )
+        return bool(re.search(r"\b(?:BUY\s+)?ABOVE\s+\d+", blob, re.IGNORECASE))
+
+    def _breakout_entry_bounds(self, trade_data: dict) -> tuple[float, float] | None:
+        low = self._range_low(trade_data)
+        if low is None or low <= 0:
+            return None
+        buffer_pts = float(getattr(Config, "ENTRY_BREAKOUT_BUFFER_PTS", 2.0) or 0.0)
+        return float(low), float(low) + max(0.0, buffer_pts)
+
+    def _ltp_ready_for_entry(self, trade_data: dict, ltp: float) -> bool:
+        if not ltp:
+            return False
+        if (trade_data.get("action") or "BUY").upper() == "BUY" and self._is_breakout_entry(trade_data):
+            bounds = self._breakout_entry_bounds(trade_data)
+            if not bounds:
+                return False
+            trigger, cap = bounds
+            if ltp < trigger:
+                return False
+            if ltp <= cap:
+                return True
+            rr_now = self._rr_at_entry(trade_data, float(ltp))
+            min_rr = float(getattr(Config, "CHASE_MIN_RR", 1.0) or 0.0)
+            return min_rr <= 0 or rr_now >= min_rr
+        return self._ltp_in_range(trade_data, ltp)
 
     def _lookup_key(self, symbol: str, trades: dict | None = None) -> str | None:
         text = str(symbol or "")
@@ -3937,7 +3998,16 @@ class Trader:
         broker = broker_symbol(text)
         matches = [key for key in book if broker_symbol(key) == broker]
         if channel:
-            matches = [key for key in matches if not is_book_key(key) or channel_id_of(key) == channel]
+            channel_matches = [
+                key for key in matches
+                if not is_book_key(key) or channel_id_of(key) in (0, channel)
+            ]
+            if len(channel_matches) == 1:
+                return channel_matches[0]
+            exact = [key for key in channel_matches if is_book_key(key) and channel_id_of(key) == channel]
+            if len(exact) == 1:
+                return exact[0]
+            matches = channel_matches
         if len(matches) == 1:
             return matches[0]
         return None
@@ -3951,7 +4021,7 @@ class Trader:
         for existing, raw in trades.items():
             if broker_symbol(existing) != broker:
                 continue
-            if is_book_key(existing) and channel_id_of(existing) == int(channel_id or 0):
+            if is_book_key(existing) and channel_id_of(existing) in (0, int(channel_id or 0)):
                 return True
             if not is_book_key(existing):
                 rec_channel = 0
@@ -4357,6 +4427,38 @@ class Trader:
         current = self._normalize_active_trade_record(trades.get(key))
         oid = str(order_id or "")
         current["smart_order_id"] = oid
+        incoming_entry_id = str(entry_order_id or "").strip()
+        known_entry_ids = []
+        for raw_id in list(current.get("entry_order_ids") or []):
+            sid = str(raw_id or "").strip()
+            if sid and sid not in known_entry_ids:
+                known_entry_ids.append(sid)
+        prior_entry_id = str(current.get("entry_order_id") or "").strip()
+        if prior_entry_id and prior_entry_id not in known_entry_ids:
+            known_entry_ids.append(prior_entry_id)
+        if (
+            incoming_entry_id
+            and incoming_entry_id not in known_entry_ids
+            and int(current.get("remaining_qty") or current.get("entry_qty") or 0) > 0
+            and entry_qty is not None
+        ):
+            prev_qty = int(current.get("remaining_qty") or current.get("entry_qty") or 0)
+            add_qty = max(0, int(entry_qty))
+            prev_px = float(current.get("entry_avg_price") or 0.0)
+            add_px = float(entry_avg_price or 0.0)
+            total_qty = prev_qty + add_qty
+            if total_qty > 0 and prev_px > 0 and add_px > 0:
+                entry_avg_price = ((prev_px * prev_qty) + (add_px * add_qty)) / total_qty
+            entry_qty = total_qty
+            remaining_qty = total_qty
+            logger.warning(
+                f"[STAGE 4] Additional fill for {broker_symbol(symbol)}: "
+                f"+{add_qty} on existing {prev_qty}; book qty now {total_qty}."
+            )
+        if incoming_entry_id and incoming_entry_id not in known_entry_ids:
+            known_entry_ids.append(incoming_entry_id)
+        if known_entry_ids:
+            current["entry_order_ids"] = known_entry_ids
         if stop_loss is not None:
             current["stop_loss"] = float(stop_loss)
             # Fresh protection uses channel SL as the authoritative true SL unless already explicitly tracked.
@@ -7602,6 +7704,8 @@ class Trader:
                 )
             return f"❌ LIMIT order failed: {e}"
 
+        channel_id = int(trade_data.get("signal_channel_id") or self.current_signal_channel() or 0)
+        trade_data["signal_channel_id"] = channel_id
         item = {
             "id": str(uuid.uuid4())[:12],
             "kind": "limit_single",
@@ -7613,6 +7717,7 @@ class Trader:
             "segment": segment,
             "groww_order_id": oid,
             "limit_price": lim,
+            "signal_channel_id": channel_id,
         }
         self._append_pending(item)
         ltp_text = f" | LTP={float(observed_ltp):.2f}" if observed_ltp is not None else ""
@@ -7652,6 +7757,15 @@ class Trader:
         now = time.time()
         kept = []
         for p in items:
+            try:
+                pending_channel = int(
+                    (p or {}).get("signal_channel_id")
+                    or ((p or {}).get("trade_data") or {}).get("signal_channel_id")
+                    or 0
+                )
+            except (TypeError, ValueError, AttributeError):
+                pending_channel = 0
+            self.bind_signal_channel(pending_channel)
             blocked = self._pending_fno_block_reason(p)
             if blocked:
                 kid = p.get("id", "?")
@@ -7719,7 +7833,7 @@ class Trader:
                     ltp = self._fetch_ltp(ex, sym, seg)
                     low = td.get("buy_range_min") or (td.get("entry_range") or [0])[0]
                     high = td.get("buy_range_max") or ((td.get("entry_range") or [0, 0])[1])
-                    if ltp and self._ltp_in_range(td, ltp):
+                    if ltp and self._ltp_ready_for_entry(td, ltp):
                         msg = self._finalize_option_order(td, ex, sym, seg, ltp=ltp)
                         out.append(f"✅ Queued entry filled: {msg}")
                     elif not ltp:
@@ -7797,6 +7911,8 @@ class Trader:
                 trade_data["quantity"] = qty
         sizing_line = self._sizing_line(trade_data, qty=qty) if qty > 0 else "📦 Sizing: n/a"
         logger.info(f"[STAGE 4] {trading_symbol} queued sizing -> {sizing_line}")
+        channel_id = int(trade_data.get("signal_channel_id") or self.current_signal_channel() or 0)
+        trade_data["signal_channel_id"] = channel_id
         item = {
             "id": str(uuid.uuid4())[:12],
             "kind": "single",
@@ -7806,6 +7922,7 @@ class Trader:
             "exchange": exchange,
             "trading_symbol": trading_symbol,
             "segment": segment,
+            "signal_channel_id": channel_id,
         }
         self._append_pending(item)
         ltp_text = f" (LTP={float(observed_ltp):.2f})" if observed_ltp is not None else ""
@@ -8152,6 +8269,29 @@ class Trader:
         if not ltp:
             logger.warning(f"[STAGE 4] LTP fetch failed for {found_symbol}.")
             return "⚠️ Could not read LTP — cannot verify entry range. Not queued."
+
+        if action == "BUY" and self._is_breakout_entry(trade_data):
+            bounds = self._breakout_entry_bounds(trade_data)
+            if bounds:
+                trigger, cap = bounds
+                trade_data["entry_range"] = [trigger, cap]
+                trade_data["buy_range_min"] = trigger
+                trade_data["buy_range_max"] = cap
+                low, high = trigger, cap
+                logger.info(
+                    f"[STAGE 4] BREAKOUT entry {found_symbol}: trigger={trigger} buffer_cap={cap} LTP={ltp}"
+                )
+                if float(ltp) < trigger:
+                    logger.info(
+                        f"[STAGE 4] LTP {ltp} is below breakout trigger {trigger} — waiting, no limit buy."
+                    )
+                    if Config.ENTRY_QUEUE_ENABLED:
+                        return self._queue_single(
+                            trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
+                        )
+                    return (
+                        f"⏳ SKIP: BUY {found_symbol} @ {ltp} is below breakout trigger {trigger}."
+                    )
 
         if self._buy_ltp_above_range_max(trade_data, ltp):
             high = self._range_high(trade_data)

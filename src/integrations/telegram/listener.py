@@ -5,11 +5,12 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 import pytz
 import requests
 from src.core.config import Config
 from src.core import env_file
-from src.core.logger import logger
+from src.core.logger import logger, redact_secrets
 from src.trading.execution.book_key import broker_symbol, channel_id_of, is_book_key
 from src.trading.reference.option_symbols import is_index_fno
 from src.integrations.ai.assistant import Assistant
@@ -21,6 +22,29 @@ from app.bootstrap import request_graceful_restart
 
 
 REPLY_CHAIN_MAX_DEPTH = 5
+
+
+class _CatchupEvent:
+    """Minimal Telethon-like event used to replay missed channel messages."""
+
+    def __init__(self, message, chat_id: int):
+        self._message = message
+        self.raw_text = str(getattr(message, "raw_text", None) or getattr(message, "message", None) or "")
+        self.chat_id = int(chat_id)
+        self.id = int(getattr(message, "id", 0) or 0)
+        self.sender_id = getattr(message, "sender_id", None)
+        self.is_reply = bool(getattr(message, "reply_to", None) or getattr(message, "is_reply", False))
+        self.is_private = False
+        self.is_group = False
+        self.is_channel = True
+        self.chat = None
+        self.via_bot_id = getattr(message, "via_bot_id", None)
+
+    async def get_reply_message(self):
+        getter = getattr(self._message, "get_reply_message", None)
+        if callable(getter):
+            return await getter()
+        return None
 
 
 def collapse_reply_ancestor_texts(texts: list[str] | None) -> str:
@@ -214,6 +238,8 @@ class BotListener:
         self._groww_ready_last_state: dict[str, bool] = {}
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
+        self._seen_message_ids: set[tuple[int, int]] = set()
+        self._recent_signal_texts: dict[tuple[int, str], float] = {}
 
     @staticmethod
     def _parse_hhmm_ist(raw: str) -> tuple[int, int] | None:
@@ -856,6 +882,8 @@ class BotListener:
                 return
             await self.notifier.send(self._channels_status_text(note))
             logger.info(f"[STAGE 1] Signal channel {action} {chat_id}")
+            if action in ("add", "enable"):
+                await self._catch_up_signal_channel(chat_id)
             return
         if command.startswith("channel_set:"):
             parts = command.split(":", 2)
@@ -1416,6 +1444,28 @@ class BotListener:
             logger.info("[STAGE 1] Empty message body — skipping parse.")
             return
 
+        msg_id = int(getattr(event, "id", 0) or 0)
+        chat_id = int(event.chat_id)
+        if msg_id and (chat_id, msg_id) in self._seen_message_ids:
+            logger.info(f"[STAGE 1] Duplicate Telegram message {chat_id}:{msg_id} — skipping.")
+            return
+        if msg_id:
+            self._seen_message_ids.add((chat_id, msg_id))
+            if len(self._seen_message_ids) > 4000:
+                self._seen_message_ids = set(list(self._seen_message_ids)[-2000:])
+
+        fingerprint = re.sub(r"\s+", " ", child_text).strip().upper()
+        recent_key = (chat_id, fingerprint)
+        now_mono = time.monotonic()
+        window = float(getattr(Config, "DUPLICATE_SIGNAL_WINDOW_SEC", 120) or 120)
+        last_seen = self._recent_signal_texts.get(recent_key)
+        if last_seen and (now_mono - last_seen) < window and self._looks_like_entry_signal(child_text):
+            logger.info(
+                f"[STAGE 1] Duplicate channel text within {int(window)}s — skipping re-entry."
+            )
+            return
+        self._recent_signal_texts[recent_key] = now_mono
+
         # No bot token: keep accepting admin commands on the user session.
         if not bot_commands and is_admin_sender and await self._dispatch_admin_text(child_text):
             return
@@ -1541,6 +1591,65 @@ class BotListener:
         logger.info("─" * 60)
 
     @staticmethod
+    def _looks_like_entry_signal(text: str) -> bool:
+        raw = str(text or "")
+        upper = raw.upper()
+        has_contract = bool(re.search(r"\b\d{2,6}\s*(CE|PE)\b", upper)) or (" CE" in f" {upper}" or " PE" in f" {upper}")
+        has_entry = bool(re.search(r"\b(BUY|SELL|ABOVE|CMP)\b", upper))
+        return has_contract and has_entry
+
+    async def _catch_up_signal_channels(self) -> None:
+        for channel in Config.signal_channels():
+            if channel.enabled:
+                await self._catch_up_signal_channel(channel.chat_id)
+
+    async def _catch_up_signal_channel(self, chat_id: int) -> None:
+        if self.client is None:
+            return
+        lookback_min = int(getattr(Config, "SIGNAL_CATCHUP_LOOKBACK_MIN", 90) or 90)
+        entry_max_age = int(getattr(Config, "SIGNAL_CATCHUP_ENTRY_MAX_AGE_MIN", 20) or 20)
+        limit = int(getattr(Config, "SIGNAL_CATCHUP_LIMIT", 40) or 40)
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=lookback_min)
+        entry_cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=entry_max_age)
+        try:
+            messages = await self.client.get_messages(chat_id, limit=limit)
+        except Exception as e:
+            logger.warning(f"[STAGE 1] Signal catch-up failed for {chat_id}: {redact_secrets(str(e))}")
+            return
+        ordered = list(reversed(list(messages or [])))
+        replayed = 0
+        for msg in ordered:
+            msg_id = int(getattr(msg, "id", 0) or 0)
+            if not msg_id or (int(chat_id), msg_id) in self._seen_message_ids:
+                continue
+            msg_date = getattr(msg, "date", None)
+            if msg_date is not None:
+                if msg_date.tzinfo is None:
+                    msg_date = msg_date.replace(tzinfo=datetime.timezone.utc)
+                if msg_date < cutoff:
+                    continue
+            text = str(getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "")
+            if not text.strip():
+                continue
+            if (
+                self._looks_like_entry_signal(text)
+                and msg_date is not None
+                and msg_date < entry_cutoff
+            ):
+                logger.info(
+                    f"[STAGE 1] Catch-up skipped stale entry {chat_id}:{msg_id} "
+                    f"(older than {entry_max_age} min)."
+                )
+                self._seen_message_ids.add((int(chat_id), msg_id))
+                continue
+            event = _CatchupEvent(msg, int(chat_id))
+            logger.info(f"[STAGE 1] Catch-up replay {chat_id}:{msg_id}")
+            await self._handle_message(event)
+            replayed += 1
+        if replayed:
+            logger.info(f"[STAGE 1] Catch-up replayed {replayed} message(s) for channel {chat_id}.")
+
+    @staticmethod
     def _detect_size_override_advisory(text: str) -> tuple[str, str, str]:
         t = str(text or "").upper()
         scope = "ALL"
@@ -1638,11 +1747,27 @@ class BotListener:
 
     @staticmethod
     def _bot_api(token: str, method: str, **params):
-        resp = requests.get(
-            f"https://api.telegram.org/bot{token}/{method}",
-            params=params,
-            timeout=35,
-        )
+        retries = max(1, int(getattr(Config, "TELEGRAM_HTTP_RETRIES", 3) or 3))
+        last_exc = None
+        resp = None
+        for attempt in range(1, retries + 1):
+            try:
+                resp = requests.get(
+                    f"https://api.telegram.org/bot{token}/{method}",
+                    params=params,
+                    timeout=35,
+                )
+                last_exc = None
+                break
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                last_exc = exc
+                if attempt >= retries:
+                    break
+                time.sleep(min(8.0, 1.5 * attempt))
+        if last_exc is not None:
+            raise last_exc
+        if resp is None:
+            raise RuntimeError(f"Telegram {method} returned no response")
         try:
             data = resp.json()
         except ValueError as e:
@@ -1707,7 +1832,7 @@ class BotListener:
             try:
                 updates, offset = await asyncio.to_thread(self._bot_fetch_updates, token, offset)
             except Exception as e:
-                logger.warning(f"Admin command bot poll failed: {e}")
+                logger.warning(f"Admin command bot poll failed: {redact_secrets(str(e))}")
                 await asyncio.sleep(5)
                 continue
             for update in updates:
@@ -1750,7 +1875,7 @@ class BotListener:
             me = await self.client.get_me()
             logger.info(f"Connected to Telegram as: {getattr(me, 'first_name', '')}")
         except Exception as e:
-            logger.warning(f"Telegram identity lookup failed: {e}")
+            logger.warning(f"Telegram identity lookup failed: {redact_secrets(str(e))}")
         logger.info(f"🔔 ALERTS CHANNEL: {alerts_id}")
         logger.info(f"🤖 COMMAND CHAT: {command_id} (admin user {Config.ADMIN_ID})")
         startup_detail = (
@@ -1784,6 +1909,7 @@ class BotListener:
             await self._handle_message(event)
 
         logger.info("Bot Connection Established.")
+        await self._catch_up_signal_channels()
         await self.client.run_until_disconnected()
 
     async def stop(self):

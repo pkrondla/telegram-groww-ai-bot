@@ -168,6 +168,15 @@ class Config:
     # Single-leg only: place a broker LIMIT at range edge and poll order status (spreads still use LTP queue)
     # BUY → limit price = range low; SELL → limit price = range low (minimum premium for short)
     ENTRY_SINGLE_LIMIT_ORDER = os.getenv("ENTRY_SINGLE_LIMIT_ORDER", "true").lower() == "true"
+    # "Buy above X" waits until premium trades through X, then allows this many points of buffer.
+    ENTRY_BREAKOUT_BUFFER_PTS = max(0.0, float(os.getenv("ENTRY_BREAKOUT_BUFFER_PTS", "2")))
+    # Ignore a repeated identical channel post of the same text inside this window.
+    DUPLICATE_SIGNAL_WINDOW_SEC = max(15, int(os.getenv("DUPLICATE_SIGNAL_WINDOW_SEC", "120")))
+    # Replay recent signal-channel messages after startup or when a channel is armed.
+    SIGNAL_CATCHUP_LOOKBACK_MIN = max(5, int(os.getenv("SIGNAL_CATCHUP_LOOKBACK_MIN", "90")))
+    SIGNAL_CATCHUP_ENTRY_MAX_AGE_MIN = max(5, int(os.getenv("SIGNAL_CATCHUP_ENTRY_MAX_AGE_MIN", "20")))
+    SIGNAL_CATCHUP_LIMIT = max(10, int(os.getenv("SIGNAL_CATCHUP_LIMIT", "40")))
+    TELEGRAM_HTTP_RETRIES = max(1, int(os.getenv("TELEGRAM_HTTP_RETRIES", "3")))
     # Simple BUY chase policy: if LTP is above range max, allow market entry only when
     # reward:risk at current LTP is >= CHASE_MIN_RR; otherwise place LIMIT at RR=CHASE_MIN_RR price.
     CHASE_MIN_RR = max(0.0, float(os.getenv("CHASE_MIN_RR", "1.0")))

@@ -394,6 +394,8 @@ class Assistant:
             n = self._normalize_for_match(chunk)
             if not n:
                 continue
+            if self._is_non_instruction_exit_text(chunk):
+                continue
             for phrase in self._EXIT_PHRASES:
                 # Keep colon-style P&L summaries strict so generic commentary like
                 # "profit booking" does not become a forced EXIT_ALL.
@@ -428,6 +430,8 @@ class Assistant:
         """
         n = cls._normalize_for_match(tail)
         if not n:
+            return False
+        if cls._is_non_instruction_exit_text(tail):
             return False
         for phrase in cls._EXIT_PHRASES:
             if cls._normalize_for_match(phrase) in n:
@@ -931,6 +935,9 @@ class Assistant:
                 return None, "missing_restore_symbol"
 
         if action == "EXTEND_RANGE":
+            # Recaps like "155 to 180" are not range extensions.
+            if self._detect_range_extend(child) is None:
+                return None, "extend_range_without_ceiling_phrase"
             # Must be a reply with a valid new upper price in entry_range.
             er = data.get("entry_range")
             try:
@@ -1236,6 +1243,55 @@ class Assistant:
         data["buy_range_max"] = float(data.get("entry_range", [0, 0])[1])
         return data
 
+    @classmethod
+    def _is_breakout_entry_text(cls, text: str) -> bool:
+        raw = str(text or "")
+        if not raw.strip():
+            return False
+        return bool(
+            re.search(
+                r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?\b|\bBREAK(?:OUT)?\s+(?:ABOVE\s+)?\d+(?:\.\d+)?\b",
+                raw,
+                re.IGNORECASE,
+            )
+        )
+
+    def _apply_entry_style(self, data: dict, source_text: str) -> dict:
+        if not isinstance(data, dict):
+            return data
+        action = str(data.get("action") or "").upper()
+        if action != "BUY":
+            data["entry_style"] = str(data.get("entry_style") or "RANGE").upper() or "RANGE"
+            return data
+        if self._is_breakout_entry_text(source_text):
+            data["entry_style"] = "BREAKOUT"
+            logger.info("[STAGE 2] Entry style: BREAKOUT (buy-above / breakout trigger).")
+        else:
+            data["entry_style"] = str(data.get("entry_style") or "RANGE").upper() or "RANGE"
+        return data
+
+    @classmethod
+    def _has_fresh_entry_call(cls, text: str) -> bool:
+        n = cls._normalize_for_match(text)
+        return bool(re.search(r"\b(?:BUY|SELL)\b", n)) and bool(re.search(r"\b(?:CE|PE)\b", n))
+
+    @classmethod
+    def _is_non_instruction_exit_text(cls, text: str) -> bool:
+        """Questions and scoreboard recaps must not force EXIT_ALL."""
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        n = cls._normalize_for_match(raw)
+        if "?" in raw:
+            return True
+        if re.search(r"\b(?:HOW MANY|HOW MUCH|WHO ALL|WHO HAS|KITNE|KITNA)\b", n):
+            return True
+        if re.search(r"\bBOOKED PROFIT\b", n) and re.search(r"\b(?:HOW|TRADERS?|MEMBERS?|ANY)\b", n):
+            return True
+        if re.search(r"\b(?:JUST WATCH|WATCHING|WATCH KR)\b", n):
+            return True
+        return False
+
     @staticmethod
     def _safe_underlying(raw: str, strike: str, option_type: str) -> str:
         s = str(raw or "").upper().strip()
@@ -1403,6 +1459,11 @@ Rules:
             logger.info("[STAGE 2] Decision: IGNORE — reply is ack-only tail.")
             return None
 
+        scan_text = tail or child_text or text
+        if self._is_non_instruction_exit_text(scan_text) and not self._has_fresh_entry_call(scan_text):
+            logger.info("[STAGE 2] Decision: IGNORE — question/scoreboard commentary, not an exit instruction.")
+            return None
+
         # Typo correction: "23800 PE TYPO" on a reply should amend parent instrument.
         if has_context and tail.strip():
             strike_fix = self._detect_typo_correction(tail)
@@ -1441,6 +1502,7 @@ Rules:
                         return None
                     data = self._apply_alias_to_data(data)
                     data = self._apply_symbol_factory(data)
+                    data = self._apply_entry_style(data, f"{parent_text} {child_text} {tail}")
                     logger.info(
                         f"[STAGE 2] Signal ready (typo-corrected): {data['action']} "
                         f"{data.get('stock')} strike={data.get('strike')} {data.get('option_type')}"
@@ -2064,6 +2126,10 @@ Return is_trade: false for:
             logger.info(f"[STAGE 2] Validator passed: {reason}")
             data = self._apply_alias_to_data(data)
             data = self._apply_symbol_factory(data)
+            data = self._apply_entry_style(
+                data,
+                "\n".join([str(text or ""), str(parent_text or ""), str(child_text or ""), str(tail or "")]),
+            )
             if str(data.get("action") or "").upper() in ("BUY", "UPDATE_TGT"):
                 # Preserve line boundaries so "TARGETS: ..." parsing does not
                 # bleed into the next appended message fragment (which can

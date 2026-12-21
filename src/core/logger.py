@@ -1,10 +1,42 @@
 import logging
+import re
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 import requests
 from .config import Config
+
+_BOT_URL_TOKEN_RE = re.compile(r"/bot[^/\s]+/", re.IGNORECASE)
+_BOT_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
+
+
+def redact_secrets(text: str) -> str:
+    """Strip Telegram bot tokens from log lines and alert bodies."""
+    raw = str(text or "")
+    raw = _BOT_URL_TOKEN_RE.sub("/bot***REDACTED***/", raw)
+    return _BOT_TOKEN_RE.sub("***REDACTED_TOKEN***", raw)
+
+
+class RedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str):
+                record.msg = redact_secrets(record.msg)
+            if record.args:
+                if isinstance(record.args, dict):
+                    record.args = {
+                        key: redact_secrets(value) if isinstance(value, str) else value
+                        for key, value in record.args.items()
+                    }
+                elif isinstance(record.args, tuple):
+                    record.args = tuple(
+                        redact_secrets(value) if isinstance(value, str) else value
+                        for value in record.args
+                    )
+        except Exception:
+            pass
+        return True
 
 
 class TelegramErrorAlertHandler(logging.Handler):
@@ -25,7 +57,7 @@ class TelegramErrorAlertHandler(logging.Handler):
         if not Config.BOT_TOKEN or not alerts_chat_id:
             return
         try:
-            msg = self.format(record)
+            msg = redact_secrets(self.format(record))
             fp = f"{record.levelname}|{record.name}|{record.msg}"
             now = time.time()
             if fp == self._last_fingerprint and (now - self._last_sent_at) < self._cooldown_sec:
@@ -181,6 +213,9 @@ def setup_logger():
     log_format = logging.Formatter('%(asctime)s [%(levelname)s] :: %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
     c_handler.setFormatter(log_format)
     f_handler.setFormatter(log_format)
+    redact_filter = RedactingFilter()
+    c_handler.addFilter(redact_filter)
+    f_handler.addFilter(redact_filter)
 
     # Add handlers to the logger
     logger.addHandler(c_handler)
@@ -190,6 +225,7 @@ def setup_logger():
     err_handler = TelegramErrorAlertHandler(cooldown_sec=20)
     err_handler.setLevel(logging.ERROR)
     err_handler.setFormatter(log_format)
+    err_handler.addFilter(redact_filter)
     logger.addHandler(err_handler)
 
     # logging.getLogger(__name__) in trader/db/queue_manager must not fall
@@ -203,6 +239,7 @@ def setup_logger():
         last_resort = logging.StreamHandler(log_stream)
         last_resort.setLevel(logging.WARNING)
         last_resort.setFormatter(log_format)
+        last_resort.addFilter(redact_filter)
         logging.lastResort = last_resort
     except Exception:
         logging.lastResort = None

@@ -107,6 +107,10 @@ class Config:
     MULTI_TARGET_ENABLED = os.getenv("MULTI_TARGET_ENABLED", "true").lower() == "true"
     TARGET_SPLIT_2 = os.getenv("TARGET_SPLIT_2", "60:40").strip()
     TARGET_SPLIT_3 = os.getenv("TARGET_SPLIT_3", "60:30:10").strip()
+    # One-lot runners cannot split. Aim the OCO at the last listed target and
+    # lock SL when T1 / T2 print, so T2/T3 can still be captured.
+    SINGLE_LOT_TRAIL_ENABLED = os.getenv("SINGLE_LOT_TRAIL_ENABLED", "true").lower() == "true"
+    SINGLE_LOT_TRAIL_POLL_SEC = max(3, int(os.getenv("SINGLE_LOT_TRAIL_POLL_SEC", "5")))
     # Price tick size used to sanitize OCO target/SL prices before broker API calls.
     TARGET_PRICE_TICK_SIZE = max(0.01, float(os.getenv("TARGET_PRICE_TICK_SIZE", "0.05")))
     # Position sizing mode by segment: fixed (configured lots) or risk (SL-distance based).

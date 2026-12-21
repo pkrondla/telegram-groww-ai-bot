@@ -53,6 +53,16 @@ class TestDeriveProgressionSlTrue:
         # SL must move up to at least entry price
         assert result >= 100.0
 
+    def test_t1_touched_raises_sl_to_entry(self):
+        rec = self._rec(sl_true=50, stop_loss=50, entry=100)
+        result = Trader._derive_progression_sl_true(rec, "T1_TOUCHED")
+        assert result >= 100.0
+
+    def test_t2_touched_raises_sl_to_t1_signal(self):
+        rec = self._rec(sl_true=50, stop_loss=50, entry=100, signal_targets=[120.0, 150.0, 180.0])
+        result = Trader._derive_progression_sl_true(rec, "T2_TOUCHED")
+        assert result >= 120.0
+
     def test_t2_hit_raises_sl_to_t1_signal(self):
         rec = self._rec(sl_true=50, stop_loss=50, entry=100, signal_targets=[120.0, 150.0])
         result = Trader._derive_progression_sl_true(rec, "T2_HIT")
@@ -122,3 +132,15 @@ class TestRecomputeLegProgress:
         rec = self._make_rec(entry_qty=100, legs=[])
         result_rec, stage = trader._recompute_leg_progress(rec=rec, open_qty=100)
         assert stage == "NONE"
+
+    def test_open_runner_keeps_t1_touched_stage(self, trader):
+        rec = self._make_rec(
+            entry_qty=65,
+            legs=[
+                {"smart_order_id": "R1", "qty": 65, "target_index": 2, "status": "ACTIVE"},
+            ],
+        )
+        rec["sl_progress_stage"] = "T1_TOUCHED"
+        rec["lot_size"] = 65
+        _result_rec, stage = trader._recompute_leg_progress(rec=rec, open_qty=65)
+        assert stage == "T1_TOUCHED"

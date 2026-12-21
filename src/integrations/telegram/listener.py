@@ -387,6 +387,28 @@ class BotListener:
                 logger.error(f"EOD summary scheduler error: {e}")
                 await asyncio.sleep(interval)
 
+    async def _single_lot_trail_watcher(self):
+        if not Config.SINGLE_LOT_TRAIL_ENABLED or not Config.MULTI_TARGET_ENABLED:
+            return
+        interval = max(3, Config.SINGLE_LOT_TRAIL_POLL_SEC)
+        logger.info(f"Single-lot trail watcher started (every {interval}s).")
+        while not self._stop.is_set():
+            try:
+                await asyncio.sleep(interval)
+                if not self._is_broker_window_open_ist():
+                    continue
+                for account_id, rt in self.multi_account.runtimes().items():
+                    alerts = await asyncio.to_thread(rt.trader.run_single_lot_trail_tick)
+                    for alert in alerts or []:
+                        try:
+                            await self.notifier.send(f"1-lot trail [{account_id}]\n\n{alert}")
+                        except Exception as notify_err:
+                            logger.error(f"Single-lot trail notify error: {notify_err}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Single-lot trail watcher error: {e}")
+
     async def _active_trade_reconciler(self):
         if not Config.ACTIVE_RECONCILE_ENABLED:
             return
@@ -1896,6 +1918,7 @@ class BotListener:
             asyncio.create_task(self._eod_summary_scheduler()),
             asyncio.create_task(self._pending_entry_watcher()),
             asyncio.create_task(self._management_queue_watcher()),
+            asyncio.create_task(self._single_lot_trail_watcher()),
             asyncio.create_task(self._active_trade_reconciler()),
             asyncio.create_task(self._auto_rearm_scheduler()),
             asyncio.create_task(self._groww_auth_watcher()),

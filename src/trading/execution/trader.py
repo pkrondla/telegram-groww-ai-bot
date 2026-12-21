@@ -47,6 +47,7 @@ class Trader:
     
     # Stored in active_trades.json when a BUY was validated in dry run but not sent to Groww.
     DRY_RUN_PLACEHOLDER_ORDER_ID = "DRY_RUN_NO_ORDER"
+    _SL_PROGRESS_STAGES = ("NONE", "T1_HIT", "T2_HIT", "T1_TOUCHED", "T2_TOUCHED")
     SMART_SEGMENT = "FNO"
     # GrowwBot entries use NRML. ORB on the same account uses MIS — never treat MIS net as ours.
     DEFAULT_PRODUCT = "NRML"
@@ -3810,7 +3811,7 @@ class Trader:
             out = self._refresh_remaining_qty(out)
         return out, False
 
-    def sync_target_progression_for_symbol(self, symbol: str) -> str | None:
+    def sync_target_progression_for_symbol(self, symbol: str, forced_touch: int = 0) -> str | None:
         """
         Immediate broker-validated progression check for one symbol.
         Used by target-hit message flow to avoid waiting for periodic reconcile.
@@ -3831,7 +3832,16 @@ class Trader:
         rec, shrunk = self._align_remaining_to_nrml_broker(rec, qty)
         if shrunk:
             self._persist_active_trade_record(resolved, rec)
-        return self._sync_multi_target_progress_for_symbol(resolved, rec, pos or {})
+        fill_msg = self._sync_multi_target_progress_for_symbol(resolved, rec, pos or {})
+        runner_msg = self.sync_single_lot_runner_for_symbol(
+            resolved,
+            rec=self._get_active_trade_record(resolved) or rec,
+            forced_touch=int(forced_touch or 0),
+            position=pos or {},
+        )
+        if fill_msg and runner_msg:
+            return f"{fill_msg}\n{runner_msg}"
+        return fill_msg or runner_msg
 
     def admin_sync_target_progression(self, symbol_filter: str | None = None) -> str:
         """
@@ -3887,7 +3897,7 @@ class Trader:
             lines.append("Errors:\n" + "\n".join(errors))
         if not applied and not errors:
             lines.append(
-                "No progression applied. Typical reasons: fewer than 2 OCO legs, "
+                "No progression applied. Typical reasons: no T1/T2 lock due, "
                 "no open broker qty, or SL stage already matches inferred fills."
             )
         return "\n".join(lines)
@@ -4164,7 +4174,21 @@ class Trader:
                         t = 0.0
                     if t > 0 and t not in inferred:
                         inferred.append(t)
-                if inferred:
+                existing_targets = []
+                raw_existing = out.get("signal_targets")
+                if isinstance(raw_existing, list):
+                    for item in raw_existing:
+                        try:
+                            tv = float(item)
+                        except Exception:
+                            continue
+                        if tv > 0 and tv not in existing_targets:
+                            existing_targets.append(tv)
+                # A 1-lot runner has one live OCO on the last target. Keep the
+                # original T1/T2/T3 ladder so later locks can still see T1.
+                if existing_targets:
+                    out["signal_targets"] = existing_targets[:3]
+                elif inferred:
                     out["signal_targets"] = inferred[:3]
             # Durable logical-leg protection plan (backward-compatible migration from oco_legs).
             raw_plan_legs = out.get("protection_plan_legs")
@@ -4283,7 +4307,7 @@ class Trader:
             elif float(out.get("target") or 0) > 0:
                 out["signal_targets"] = [float(out.get("target") or 0)]
             stage = str(out.get("sl_progress_stage") or "").upper().strip()
-            out["sl_progress_stage"] = stage if stage in ("NONE", "T1_HIT", "T2_HIT") else "NONE"
+            out["sl_progress_stage"] = stage if stage in Trader._SL_PROGRESS_STAGES else "NONE"
             for k in ("sl_true",):
                 if k in out:
                     try:
@@ -4507,7 +4531,7 @@ class Trader:
             current["signal_targets"] = norm_targets[:3]
         if sl_progress_stage is not None:
             stage = str(sl_progress_stage or "").upper().strip()
-            current["sl_progress_stage"] = stage if stage in ("NONE", "T1_HIT", "T2_HIT") else "NONE"
+            current["sl_progress_stage"] = stage if stage in self._SL_PROGRESS_STAGES else "NONE"
         if oco_legs is not None:
             current["oco_legs"] = []
             for leg in oco_legs:
@@ -4962,9 +4986,9 @@ class Trader:
         t1_signal = float(cls._num_or(signal_targets[0] if signal_targets else rec.get("target"), 0.0))
 
         desired = cur_true if cur_true > 0 else base_sl
-        if hit_stage == "T1_HIT" and entry > 0:
+        if hit_stage in ("T1_HIT", "T1_TOUCHED") and entry > 0:
             desired = max(desired, entry)
-        elif hit_stage == "T2_HIT" and t1_signal > 0:
+        elif hit_stage in ("T2_HIT", "T2_TOUCHED") and t1_signal > 0:
             desired = max(desired, t1_signal)
         return float(desired if desired > 0 else 0.0)
 
@@ -4975,6 +4999,7 @@ class Trader:
         open_qty: int,
     ) -> tuple[dict, str]:
         out = self._normalize_active_trade_record(rec)
+        prev_stage = str(out.get("sl_progress_stage") or "NONE").upper().strip() or "NONE"
         legs = self._sorted_oco_legs(out)
         if not legs:
             return out, "NONE"
@@ -5004,6 +5029,9 @@ class Trader:
             stage = "T2_HIT"
         elif highest_hit >= 1:
             stage = "T1_HIT"
+        # Price-touch locks on a still-open 1-lot runner are not fills.
+        if stage == "NONE" and prev_stage in ("T1_TOUCHED", "T2_TOUCHED") and open_q > 0:
+            stage = prev_stage
 
         out["oco_legs"] = legs
         out["sl_progress_stage"] = stage
@@ -5210,6 +5238,201 @@ class Trader:
         if new_stage == "T2_HIT":
             return f"🔐 SL progression for {symbol}: T2 filled, SL moved to T1 signal ({next_true})."
         return None
+
+    @staticmethod
+    def _channel_target_hit_index(text: str) -> int:
+        raw = str(text or "")
+        if not raw.strip():
+            return 0
+        upper = raw.upper()
+        if not re.search(r"\bHITS?\b", upper) and "TGT DONE" not in upper and "TARGET DONE" not in upper:
+            if not re.search(r"\b(?:1ST|FIRST|2ND|SECOND)\s+(?:TGT|TARGET)\b", upper):
+                return 0
+        if re.search(r"\b(?:TARGET|TGT|T)\s*3\b", upper) or re.search(r"\b(?:3RD|THIRD)\s+(?:TGT|TARGET)\b", upper):
+            return 3
+        if re.search(r"\b(?:TARGET|TGT|T)\s*2\b", upper) or re.search(r"\b(?:2ND|SECOND)\s+(?:TGT|TARGET)\b", upper):
+            return 2
+        if re.search(r"\b(?:TARGET|TGT|T)\s*1\b", upper) or re.search(r"\b(?:1ST|FIRST)\s+(?:TGT|TARGET)\b", upper):
+            return 1
+        return 0
+
+    def _record_signal_targets(self, rec: dict) -> list[float]:
+        raw = rec.get("signal_targets") if isinstance(rec, dict) else None
+        out: list[float] = []
+        if isinstance(raw, list):
+            for item in raw:
+                try:
+                    value = float(item)
+                except Exception:
+                    continue
+                if value > 0:
+                    out.append(value)
+        if not out:
+            try:
+                single = float((rec or {}).get("target") or 0)
+            except Exception:
+                single = 0.0
+            if single > 0:
+                out = [single]
+        return out[:3]
+
+    def _is_single_lot_runner(self, rec: dict) -> bool:
+        if not Config.MULTI_TARGET_ENABLED or not Config.SINGLE_LOT_TRAIL_ENABLED:
+            return False
+        rec_norm = rec if isinstance(rec, dict) else {}
+        targets = self._record_signal_targets(rec_norm)
+        if len(targets) < 2:
+            return False
+        legs = [
+            leg for leg in self._sorted_oco_legs(rec_norm)
+            if str(leg.get("status") or "ACTIVE").upper() == "ACTIVE"
+        ]
+        if len(legs) != 1:
+            return False
+        lot_size = int(self._num_or(rec_norm.get("lot_size"), 0))
+        qty = int(self._num_or(rec_norm.get("remaining_qty"), 0)) or int(self._num_or(rec_norm.get("entry_qty"), 0))
+        if lot_size > 0 and qty > lot_size:
+            return False
+        leg = legs[0]
+        idx = int(self._num_or(leg.get("target_index"), 0))
+        signal = float(self._num_or(leg.get("target_signal"), 0.0))
+        last = float(targets[-1])
+        return idx >= 2 or (last > 0 and abs(signal - last) <= 0.051)
+
+    def _ltp_for_runner(self, symbol: str, rec: dict, position: dict | None = None) -> float:
+        broker = broker_symbol(symbol)
+        pos = position if isinstance(position, dict) else {}
+        if not pos:
+            try:
+                pos, _qty = self._get_open_position_for_symbol(
+                    broker, product=self._record_product(rec)
+                )
+                pos = pos or {}
+            except Exception:
+                pos = {}
+        exchange = str(pos.get("exchange") or rec.get("exchange") or "NSE")
+        segment = str(pos.get("segment") or rec.get("segment") or self.SMART_SEGMENT)
+        return float(self._fetch_ltp(exchange, broker, segment) or 0.0)
+
+    def sync_single_lot_runner_for_symbol(
+        self,
+        symbol: str,
+        *,
+        rec: dict | None = None,
+        ltp: float | None = None,
+        forced_touch: int = 0,
+        position: dict | None = None,
+    ) -> str | None:
+        """
+        One-lot runner: keep the last target live, and when T1 / T2 print
+        raise SL so a failed later target does not give the trade back to the original stop.
+        """
+        resolved = self.resolve_active_symbol(symbol) or symbol
+        current = rec if isinstance(rec, dict) else (self._get_active_trade_record(resolved) or {})
+        if not current:
+            return None
+        current = self._normalize_active_trade_record(current)
+        if not self._is_single_lot_runner(current):
+            return None
+
+        targets = self._record_signal_targets(current)
+        observed = float(ltp) if ltp is not None else 0.0
+        if observed <= 0 and int(forced_touch or 0) <= 0:
+            observed = self._ltp_for_runner(resolved, current, position)
+
+        touch = int(forced_touch or 0)
+        if observed > 0:
+            if observed + 1e-9 >= float(targets[0]):
+                touch = max(touch, 1)
+            if len(targets) >= 3 and observed + 1e-9 >= float(targets[1]):
+                touch = max(touch, 2)
+        if touch <= 0:
+            return None
+
+        want_stage = "T2_TOUCHED" if touch >= 2 and len(targets) >= 3 else "T1_TOUCHED"
+        prev_stage = str(current.get("sl_progress_stage") or "NONE").upper().strip() or "NONE"
+        stage_rank = {"NONE": 0, "T1_TOUCHED": 1, "T1_HIT": 1, "T2_TOUCHED": 2, "T2_HIT": 2}
+        if stage_rank.get(prev_stage, 0) > stage_rank.get(want_stage, 0):
+            want_stage = prev_stage
+        next_true = float(self._derive_progression_sl_true(current, want_stage))
+        prev_true = float(self._num_or(current.get("sl_true"), current.get("stop_loss")))
+        if next_true <= 0:
+            return None
+        sl_changed = next_true > prev_true + 1e-6
+        stage_changed = want_stage != prev_stage
+        if not sl_changed and not stage_changed:
+            return None
+
+        broker_sl = float(next_true)
+        ids = self._active_leg_order_ids(current)
+        live_ids = [
+            oid for oid in ids
+            if oid and oid != self.DRY_RUN_PLACEHOLDER_ORDER_ID
+        ]
+        if self.client is not None and live_ids and sl_changed:
+            cache: dict[str, dict] = {}
+            failed = False
+            for oid in live_ids:
+                try:
+                    broker_sl = self._modify_oco_sl(resolved, oid, next_true, payload_cache=cache)
+                except Exception as e:
+                    if self._is_stale_oco_error(str(e)):
+                        logger.info(f"[RUNNER] {resolved}: stale OCO skipped during trail lock (id={oid}).")
+                        continue
+                    failed = True
+                    logger.warning(f"[RUNNER] SL lock failed for {resolved} id={oid}: {e}")
+            if failed:
+                return f"⚠️ 1-lot trail lock failed for {resolved}: broker SL was not updated."
+
+        self._save_active_trade(
+            resolved,
+            str(current.get("smart_order_id") or ""),
+            stop_loss=float(broker_sl),
+            sl_progress_stage=want_stage,
+            oco_legs=current.get("oco_legs"),
+            signal_targets=current.get("signal_targets"),
+            protection_plan_legs=current.get("protection_plan_legs"),
+        )
+        self._update_active_trade_levels(
+            resolved,
+            stop_loss=float(broker_sl),
+            sl_true=float(next_true),
+        )
+        if want_stage == "T2_TOUCHED":
+            msg = (
+                f"🔐 1-lot trail for {resolved}: T2 reached, SL moved to T1 "
+                f"({next_true:.2f}). Runner stays on T{len(targets)}."
+            )
+        else:
+            msg = (
+                f"🔐 1-lot trail for {resolved}: T1 reached, SL moved to entry "
+                f"({next_true:.2f}). Runner stays on T{len(targets)}."
+            )
+        logger.info(f"[RUNNER] {msg}")
+        return msg
+
+    def run_single_lot_trail_tick(self) -> list[str]:
+        """Poll LTP for open 1-lot runners and lock SL when T1 / T2 print."""
+        alerts: list[str] = []
+        if not Config.SINGLE_LOT_TRAIL_ENABLED or not Config.MULTI_TARGET_ENABLED:
+            return alerts
+        active = self._load_active_trades()
+        if not active:
+            return alerts
+        for raw_key, raw_rec in list(active.items()):
+            try:
+                channel_id = channel_id_of(raw_key) if is_book_key(raw_key) else self.current_signal_channel()
+                self.bind_signal_channel(channel_id)
+                symbol = broker_symbol(raw_key)
+                rec = self._normalize_active_trade_record(raw_rec)
+                if not self._is_single_lot_runner(rec):
+                    continue
+                msg = self.sync_single_lot_runner_for_symbol(symbol, rec=rec)
+                if msg:
+                    alerts.append(msg)
+            except Exception as e:
+                logger.warning(f"[RUNNER] Trail tick failed for {raw_key}: {e}")
+        return alerts
 
     def _update_active_trade_levels(
         self,
@@ -6062,12 +6285,16 @@ class Trader:
         if unit <= 0:
             unit = 1
         total_lots = max(1, qty // unit)
-        # Policy: one lot cannot be split — book T1 instead of holding for T2.
+        # One lot cannot be split. With trail enabled, park the lot on the last
+        # listed target and lock SL later when T1 / T2 print. Otherwise book T1.
         if total_lots == 1:
+            runner_idx = len(targets) if Config.SINGLE_LOT_TRAIL_ENABLED and len(targets) >= 2 else 1
+            runner_tgt = float(targets[runner_idx - 1])
             logger.info(
-                f"[STAGE 4] Single-lot policy applied: total_lots=1, routing full qty={qty} to T1 ({float(targets[0]):.2f})."
+                f"[STAGE 4] Single-lot policy applied: total_lots=1, routing full qty={qty} "
+                f"to T{runner_idx} ({runner_tgt:.2f})."
             )
-            return [{"qty": qty, "target_signal": float(targets[0]), "target_index": 1}]
+            return [{"qty": qty, "target_signal": runner_tgt, "target_index": runner_idx}]
         if len(targets) == 2:
             ratios = cls._parse_split_config(Config.TARGET_SPLIT_2, 2)
             t1 = min(int(math.ceil(total_lots * ratios[0] / 100.0)), total_lots)
@@ -7358,7 +7585,6 @@ class Trader:
             symbol,
             primary_order_id,
             stop_loss=float(broker_sl),
-            target=float(signal_targets[0]),
             entry_side=str(trade_data.get("action") or "BUY").upper(),
             entry_qty=entry_qty_saved,
             remaining_qty=entry_qty_saved,
@@ -7372,6 +7598,11 @@ class Trader:
             signal_targets=list(signal_targets or []),
             sl_progress_stage="NONE",
             protection_plan_legs=protection_plan_legs,
+            target=(
+                float(created_legs[0].get("target_signal") or signal_targets[0])
+                if len(created_legs) == 1
+                else float(signal_targets[0])
+            ),
         )
         # If broker accepted entry but protection is partial, immediately force a full
         # re-arm so the position ends up with complete multi-target OCO legs.
@@ -7430,11 +7661,17 @@ class Trader:
             else:
                 rr_text = " | R:R n/a"
             leg_lines.append(
-                f"T{i+1} qty={leg_qty} (lots={lots_text}): signal {tgt_signal} → broker {tgt_broker}{rr_text}"
+                f"T{int(l.get('target_index') or (i + 1))} qty={leg_qty} (lots={lots_text}): signal {tgt_signal} → broker {tgt_broker}{rr_text}"
             )
         out = "Targets:\n" + "\n".join(leg_lines) + f"\nSL: {trade_data['stop_loss']}"
         if oco_warnings:
             out += "\n" + "\n".join([f"Warning: {w}" for w in oco_warnings])
+        try:
+            runner_msg = self.sync_single_lot_runner_for_symbol(symbol)
+            if runner_msg:
+                out += "\n" + runner_msg
+        except Exception as e:
+            logger.warning(f"[RUNNER] Immediate trail check failed for {symbol}: {e}")
         return out
 
     def _finalize_option_order(
@@ -8833,8 +9070,8 @@ class Trader:
                     failed: list[str] = []
                     if isinstance(legs, list) and legs:
                         # Multi-target update: map targets[] to legs by target_index when provided.
-                        # Single-lot entries are T1 (target_index=1). A leftover T2/T3 runner
-                        # keeps its own index so a ladder update does not pull it back to T1.
+                        # Single-lot runners keep their live target index (T2 or T3).
+                        # A leftover runner must not be pulled back to T1 by a ladder update.
                         for i, leg in enumerate(legs):
                             if not isinstance(leg, dict):
                                 continue

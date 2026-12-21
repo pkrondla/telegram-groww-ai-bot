@@ -327,7 +327,17 @@ class StateEngine:
         logger.info(f"[STAGE 3] RECONCILE requested for: {resolved}")
 
         # Immediate broker-validated progression sync for target-hit messages.
-        prog_msg = self._trader.sync_target_progression_for_symbol(resolved)
+        hit_text = " ".join(
+            part for part in (
+                str(getattr(signal, "raw_child_text", "") or ""),
+                str(getattr(signal, "raw_parent_text", "") or ""),
+            ) if part
+        )
+        forced_touch = 0
+        hit_index = getattr(self._trader, "_channel_target_hit_index", None)
+        if callable(hit_index):
+            forced_touch = int(hit_index(hit_text) or 0)
+        prog_msg = self._trader.sync_target_progression_for_symbol(resolved, forced_touch=forced_touch)
         if prog_msg:
             logger.info(f"[STAGE 3] RECONCILE progression sync: {prog_msg}")
 

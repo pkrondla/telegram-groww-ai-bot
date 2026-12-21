@@ -6,12 +6,15 @@ from src.core.env_file import (
     dotenv_path,
     format_signal_channels,
     load_fixed_lots_overrides,
+    load_target_policy_overrides,
     load_telegram_chat_overrides,
     parse_chat_id,
     parse_fixed_lots,
     parse_signal_channels,
+    parse_target_split,
     remove_env_var,
     save_fixed_lots,
+    save_target_policy,
     save_telegram_chats,
     update_env_var,
 )
@@ -474,6 +477,92 @@ class Config:
             "Fixed/risk mode is unchanged and still resets on restart."
         )
 
+    @classmethod
+    def set_target_policy(
+        cls,
+        *,
+        single_lot_trail_enabled: bool | None = None,
+        target_split_2: str | None = None,
+        target_split_3: str | None = None,
+    ) -> str:
+        """
+        Update the 1-lot trail flag and/or target split ratios in memory,
+        .env when that file exists, and the runtime file that wins on restart.
+        """
+        if (
+            single_lot_trail_enabled is None
+            and target_split_2 is None
+            and target_split_3 is None
+        ):
+            raise ValueError("No target policy setting to update.")
+
+        new_trail = bool(cls.SINGLE_LOT_TRAIL_ENABLED)
+        new_split_2 = str(cls.TARGET_SPLIT_2 or "").strip()
+        new_split_3 = str(cls.TARGET_SPLIT_3 or "").strip()
+        errors: list[str] = []
+        if single_lot_trail_enabled is not None:
+            new_trail = bool(single_lot_trail_enabled)
+        if target_split_2 is not None:
+            parsed_2 = parse_target_split(target_split_2, 2)
+            if parsed_2 is None:
+                errors.append(
+                    "Two-target split must be two whole numbers that sum to 100, for example 20:80."
+                )
+            else:
+                new_split_2 = parsed_2
+        if target_split_3 is not None:
+            parsed_3 = parse_target_split(target_split_3, 3)
+            if parsed_3 is None:
+                errors.append(
+                    "Three-target split must be three whole numbers that sum to 100, for example 10:20:70."
+                )
+            else:
+                new_split_3 = parsed_3
+        if errors:
+            raise ValueError(" ".join(errors))
+
+        cls.SINGLE_LOT_TRAIL_ENABLED = new_trail
+        cls.TARGET_SPLIT_2 = new_split_2
+        cls.TARGET_SPLIT_3 = new_split_3
+        os.environ["SINGLE_LOT_TRAIL_ENABLED"] = "true" if new_trail else "false"
+        os.environ["TARGET_SPLIT_2"] = new_split_2
+        os.environ["TARGET_SPLIT_3"] = new_split_3
+
+        env_written = False
+        env_path = dotenv_path()
+        if env_path.exists():
+            update_env_var("SINGLE_LOT_TRAIL_ENABLED", "true" if new_trail else "false", env_path)
+            update_env_var("TARGET_SPLIT_2", new_split_2, env_path)
+            update_env_var("TARGET_SPLIT_3", new_split_3, env_path)
+            env_written = True
+
+        file_path = save_target_policy(
+            single_lot_trail_enabled=new_trail,
+            target_split_2=new_split_2,
+            target_split_3=new_split_3,
+            db_path=os.getenv("DB_PATH") or cls.DB_PATH,
+        )
+        where = (
+            f"Saved to {env_path.name} and {file_path.name}."
+            if env_written
+            else f"Saved to {file_path.name}."
+        )
+        trail_state = "ON" if new_trail else "OFF"
+        off_note = (
+            "New 1-lot entries book T1 while trail is OFF."
+            if not new_trail
+            else "New 1-lot entries aim at the last listed target while trail is ON."
+        )
+        return (
+            "Target policy\n"
+            f"1-lot trail: {trail_state}\n"
+            f"2-target split: {new_split_2}\n"
+            f"3-target split: {new_split_3}\n\n"
+            f"{where} Applies immediately for new entries and on restart.\n"
+            f"{off_note}\n"
+            "Open trades keep their current OCO legs and stop."
+        )
+
 
 def _lots_count_from_env(key: str, current: int) -> int:
     try:
@@ -490,5 +579,11 @@ Config.INDEX_ORDER_LOTS_COUNT = _lots_count_from_env(
 Config.STOCK_ORDER_LOTS_COUNT = _lots_count_from_env(
     "STOCK_ORDER_LOTS_COUNT", Config.STOCK_ORDER_LOTS_COUNT
 )
+load_target_policy_overrides(Config.DB_PATH)
+Config.SINGLE_LOT_TRAIL_ENABLED = (
+    os.getenv("SINGLE_LOT_TRAIL_ENABLED", "true").lower() == "true"
+)
+Config.TARGET_SPLIT_2 = os.getenv("TARGET_SPLIT_2", Config.TARGET_SPLIT_2).strip()
+Config.TARGET_SPLIT_3 = os.getenv("TARGET_SPLIT_3", Config.TARGET_SPLIT_3).strip()
 load_telegram_chat_overrides(Config.DB_PATH)
 

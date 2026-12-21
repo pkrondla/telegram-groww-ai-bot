@@ -388,13 +388,14 @@ class BotListener:
                 await asyncio.sleep(interval)
 
     async def _single_lot_trail_watcher(self):
-        if not Config.SINGLE_LOT_TRAIL_ENABLED or not Config.MULTI_TARGET_ENABLED:
-            return
-        interval = max(3, Config.SINGLE_LOT_TRAIL_POLL_SEC)
-        logger.info(f"Single-lot trail watcher started (every {interval}s).")
+        # Stay alive when trail starts OFF so TRAIL ON can take effect without a restart.
+        logger.info("Single-lot trail watcher started.")
         while not self._stop.is_set():
             try:
+                interval = max(3, int(Config.SINGLE_LOT_TRAIL_POLL_SEC))
                 await asyncio.sleep(interval)
+                if not Config.SINGLE_LOT_TRAIL_ENABLED or not Config.MULTI_TARGET_ENABLED:
+                    continue
                 if not self._is_broker_window_open_ist():
                     continue
                 for account_id, rt in self.multi_account.runtimes().items():
@@ -635,6 +636,37 @@ class BotListener:
             if scope in ("ALL", "BOTH"):
                 return "fno_all_on" if turning_on else "fno_none"
             return f"fno_{scope.lower()}_{'on' if turning_on else 'off'}"
+        # 1-lot trail and multi-lot target splits (saved):
+        # TRAIL / SPLIT                         -> show current policy
+        # TRAIL ON|OFF                          -> enable or book 1-lot at T1
+        # SPLIT 2 20:80 / SPLIT 3 10:20:70      -> set lot ratios
+        if t in (
+            "TRAIL",
+            "TRAIL STATUS",
+            "1 LOT TRAIL",
+            "SINGLE LOT TRAIL",
+            "SPLIT",
+            "SPLIT STATUS",
+            "TARGET SPLIT",
+            "TARGET POLICY",
+        ):
+            return "target_policy_status"
+        m = re.fullmatch(
+            r"(?:1\s+LOT\s+TRAIL|SINGLE\s+LOT\s+TRAIL|TRAIL)\s+"
+            r"(ON|OFF|TRUE|FALSE|ENABLE|DISABLE|ENABLED|DISABLED)",
+            t,
+        )
+        if m:
+            enabled = m.group(1) in ("ON", "TRUE", "ENABLE", "ENABLED")
+            return "trail_on" if enabled else "trail_off"
+        m = re.fullmatch(
+            r"(?:TARGET\s+)?SPLIT\s+([23])\s+(.+)",
+            t,
+        )
+        if m:
+            return f"split_set:{m.group(1)}:{m.group(2).replace(' ', ':')}"
+        if t.startswith("TRAIL ") or t.startswith("SPLIT ") or t.startswith("TARGET SPLIT "):
+            return "target_policy_usage"
         # Admin fast exits:
         # - EXIT <TRADING_SYMBOL> : close one position
         # - EXIT ALL              : close every active position
@@ -792,6 +824,19 @@ class BotListener:
         return "\n".join(lines)
 
     @staticmethod
+    def _target_policy_status_text() -> str:
+        trail_on = "ON" if Config.SINGLE_LOT_TRAIL_ENABLED else "OFF"
+        return (
+            "Target policy\n"
+            f"1-lot trail: {trail_on}\n"
+            f"2-target split: {Config.TARGET_SPLIT_2}\n"
+            f"3-target split: {Config.TARGET_SPLIT_3}\n\n"
+            "Use TRAIL ON|OFF to change the 1-lot runner.\n"
+            "Use SPLIT 2 <T1:T2> or SPLIT 3 <T1:T2:T3>. Ratios must sum to 100.\n"
+            "Changes are saved and apply to new entries. Open trades keep their current OCO legs."
+        )
+
+    @staticmethod
     def _channels_status_text(note: str = "") -> str:
         alerts_id = Config.alerts_chat_id()
         command_id = Config.command_chat_id()
@@ -940,10 +985,13 @@ class BotListener:
         elif command == "status":
             index_fno = "ON" if Config.INDEX_FNO_ENABLED else "OFF"
             stock_fno = "ON" if Config.STOCK_FNO_ENABLED else "OFF"
+            trail_on = "ON" if Config.SINGLE_LOT_TRAIL_ENABLED else "OFF"
             lines = [
                 f"State: {self.multi_account.status_summary()}",
                 f"Index F&O: {index_fno}",
                 f"Stock F&O: {stock_fno}",
+                f"1-lot trail: {trail_on}",
+                f"Target splits: {Config.TARGET_SPLIT_2} / {Config.TARGET_SPLIT_3}",
             ]
             loaded = self.multi_account.runtimes()
             for account_id, rt in loaded.items():
@@ -1076,6 +1124,42 @@ class BotListener:
                 return
             await self.notifier.send(note)
             logger.info(f"[STAGE 1] Fixed lots updated: {note.replace(chr(10), ' | ')}")
+        elif command == "target_policy_status":
+            await self.notifier.send(self._target_policy_status_text())
+        elif command == "target_policy_usage":
+            await self.notifier.send(self._target_policy_status_text())
+        elif command == "trail_on":
+            try:
+                note = Config.set_target_policy(single_lot_trail_enabled=True)
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            await self.notifier.send(note)
+            logger.info("[STAGE 1] 1-lot trail enabled.")
+        elif command == "trail_off":
+            try:
+                note = Config.set_target_policy(single_lot_trail_enabled=False)
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            await self.notifier.send(note)
+            logger.info("[STAGE 1] 1-lot trail disabled.")
+        elif command.startswith("split_set:"):
+            parts = command.split(":", 2)
+            if len(parts) != 3 or parts[1] not in ("2", "3"):
+                await self.notifier.send(self._target_policy_status_text())
+                return
+            raw_split = parts[2].replace(":", " ")
+            try:
+                if parts[1] == "2":
+                    note = Config.set_target_policy(target_split_2=raw_split)
+                else:
+                    note = Config.set_target_policy(target_split_3=raw_split)
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            await self.notifier.send(note)
+            logger.info(f"[STAGE 1] Target split updated: {note.replace(chr(10), ' | ')}")
         elif command == "fno_status":
             await self.notifier.send(self._fno_status_text())
         elif command == "fno_index_on":
@@ -1342,6 +1426,11 @@ class BotListener:
                 "- SIZING INDEX LOTS <n> — set index fixed lots (1 to index max)\n"
                 "- SIZING STOCK LOTS <n> — set stock fixed lots (1 to stock max)\n"
                 "- SIZING LOTS <n> — set both fixed lot counts\n"
+                "- TRAIL — show 1-lot trail and target split ratios\n"
+                "- TRAIL ON|OFF — aim 1-lot runners at the last target, or book them at T1\n"
+                "- SPLIT — show the same target policy\n"
+                "- SPLIT 2 <T1:T2> — set the two-target lot split (must sum to 100)\n"
+                "- SPLIT 3 <T1:T2:T3> — set the three-target lot split (must sum to 100)\n"
                 "- FNO — show index/stock F&O entry gates\n"
                 "- FNO INDEX ON|OFF — allow or skip new index F&O entries\n"
                 "- FNO STOCK ON|OFF — allow or skip new stock F&O entries\n"

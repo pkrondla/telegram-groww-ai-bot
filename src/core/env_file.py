@@ -252,6 +252,93 @@ def save_fixed_lots(
     return path
 
 
+def parse_env_bool(raw) -> bool | None:
+    """Accept common on/off spellings. Anything else is rejected."""
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw or "").strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def parse_target_split(raw, expected_parts: int) -> str | None:
+    """
+    Canonical ``a:b`` or ``a:b:c`` when each part is a whole number and the
+    parts sum to 100. Colons or spaces are accepted.
+    """
+    text = str(raw or "").strip()
+    if not text or expected_parts not in (2, 3):
+        return None
+    if ":" in text:
+        parts = [p.strip() for p in text.split(":") if p.strip()]
+    else:
+        parts = [p for p in text.split() if p]
+    if len(parts) != int(expected_parts):
+        return None
+    vals: list[int] = []
+    for part in parts:
+        if not re.fullmatch(r"\d+", part):
+            return None
+        vals.append(int(part))
+    if sum(vals) != 100:
+        return None
+    return ":".join(str(v) for v in vals)
+
+
+def target_policy_path(db_path: str | None = None) -> Path:
+    """Runtime override file beside the SQLite database."""
+    raw = str(db_path if db_path is not None else (os.getenv("DB_PATH") or "trading_bot.db"))
+    return Path(raw).expanduser().parent / "target_policy.json"
+
+
+def load_target_policy_overrides(db_path: str | None = None) -> None:
+    """
+    Apply admin-command trail and split settings over process env.
+
+    The file lives next to the database so a restart keeps TRAIL / SPLIT changes.
+    Invalid values are ignored.
+    """
+    path = target_policy_path(db_path)
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    trail = parse_env_bool(data.get("single_lot_trail_enabled"))
+    split_2 = parse_target_split(data.get("target_split_2"), 2)
+    split_3 = parse_target_split(data.get("target_split_3"), 3)
+    if trail is not None:
+        os.environ["SINGLE_LOT_TRAIL_ENABLED"] = "true" if trail else "false"
+    if split_2 is not None:
+        os.environ["TARGET_SPLIT_2"] = split_2
+    if split_3 is not None:
+        os.environ["TARGET_SPLIT_3"] = split_3
+
+
+def save_target_policy(
+    *,
+    single_lot_trail_enabled: bool,
+    target_split_2: str,
+    target_split_3: str,
+    db_path: str | None = None,
+) -> Path:
+    path = target_policy_path(db_path)
+    payload = {
+        "single_lot_trail_enabled": bool(single_lot_trail_enabled),
+        "target_split_2": str(target_split_2),
+        "target_split_3": str(target_split_3),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def telegram_chats_path(db_path: str | None = None) -> Path:
     """Runtime override file beside the SQLite database."""
     raw = str(db_path if db_path is not None else (os.getenv("DB_PATH") or "trading_bot.db"))

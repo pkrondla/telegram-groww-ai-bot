@@ -1256,6 +1256,66 @@ class Assistant:
             )
         )
 
+    @classmethod
+    def _extract_breakout_trigger(cls, text: str) -> float | None:
+        raw = str(text or "")
+        if not raw.strip():
+            return None
+        match = re.search(
+            r"\b(?:BUY\s+)?ABOVE\s+(\d+(?:\.\d+)?)\b|\bBREAK(?:OUT)?\s+(?:ABOVE\s+)?(\d+(?:\.\d+)?)\b",
+            raw,
+            re.IGNORECASE,
+        )
+        if not match:
+            return None
+        raw_price = match.group(1) or match.group(2)
+        try:
+            price = float(raw_price)
+        except (TypeError, ValueError):
+            return None
+        return price if price > 0 else None
+
+    def _repair_breakout_entry_range(self, data: dict, source_text: str) -> dict:
+        """Fill a missing/invalid BUY range from 'Buy above X' in the raw message."""
+        if not isinstance(data, dict):
+            return data
+        if str(data.get("action") or "").upper() != "BUY":
+            return data
+        trigger = self._extract_breakout_trigger(source_text)
+        if not trigger:
+            return data
+        if self._valid_entry_range(data):
+            return data
+        data["entry_range"] = [float(trigger), float(trigger)]
+        logger.info(
+            f"[STAGE 2] Repaired breakout entry_range from message: [{trigger}, {trigger}]"
+        )
+        return data
+
+    def _repair_index_expiry_year(self, data: dict) -> dict:
+        """If day+month match this week's index expiry, replace a stale LLM year."""
+        if not isinstance(data, dict):
+            return data
+        underlying = self._safe_underlying(
+            data.get("official_symbol", data.get("stock", "")),
+            data.get("strike", ""),
+            data.get("option_type", ""),
+        )
+        if underlying not in self._INDEX_UNDERLYINGS:
+            return data
+        day = self._safe_day_2d(data.get("expiry_day") or "")
+        month = self._safe_month_abbr(data.get("expiry_month") or "")
+        if not day or not month or self._is_placeholder_expiry_day(day):
+            return data
+        week_day, week_month, week_year = self._current_week_expiry(underlying)
+        if day == week_day and month == week_month and str(data.get("expiry_year") or "") != week_year:
+            logger.info(
+                f"[STAGE 2] Repaired expiry year {data.get('expiry_year')} → {week_year} "
+                f"for {underlying} {day} {month}."
+            )
+            data["expiry_year"] = week_year
+        return data
+
     def _apply_entry_style(self, data: dict, source_text: str) -> dict:
         if not isinstance(data, dict):
             return data
@@ -1985,6 +2045,7 @@ expiry_year:
 entry_range:
   - Array [min, max] as numbers.
   - "CMP 38-42", "AT 38-42", "@ 38-42", "38 TO 42" all map to [38.0, 42.0].
+  - "Buy above 190" / "BUY ABOVE 190" maps to [190.0, 190.0]. Never leave max as 0.
   - Use [0, 0] for EXIT_ALL, TRAIL_SL, and RESTORE_SL.
 
 stop_loss:
@@ -2073,6 +2134,11 @@ Return is_trade: false for:
                     logger.info(f"[STAGE 2] Spread leg {i+1}: action={leg.get('action')} "
                                 f"symbol={leg.get('official_symbol')} strike={leg.get('strike')} "
                                 f"type={leg.get('option_type')}")
+                    source_for_repair = "\n".join(
+                        [str(text or ""), str(parent_text or ""), str(child_text or ""), str(tail or "")]
+                    )
+                    leg = self._repair_breakout_entry_range(leg, source_for_repair)
+                    leg = self._repair_index_expiry_year(leg)
                     leg, reason = self._validate_intent(
                         leg,
                         child_text=tail or child_text,
@@ -2111,6 +2177,12 @@ Return is_trade: false for:
                 data["action"] = "TRAIL_SL"
                 if rerun[1] is not None:
                     data["stop_loss"] = rerun[1]
+
+            repair_source = "\n".join(
+                [str(text or ""), str(parent_text or ""), str(child_text or ""), str(tail or "")]
+            )
+            data = self._repair_breakout_entry_range(data, repair_source)
+            data = self._repair_index_expiry_year(data)
 
             data, reason = self._validate_intent(
                 data,

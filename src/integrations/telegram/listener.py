@@ -275,10 +275,27 @@ class BotListener:
         if not Config.ENTRY_QUEUE_ENABLED:
             return
         interval = max(5, Config.ENTRY_QUEUE_POLL_SEC)
-        logger.info(f"Pending entry watcher started (every {interval}s).")
+        breakout_interval = max(5, int(getattr(Config, "ENTRY_BREAKOUT_POLL_SEC", 5) or 5))
+        logger.info(
+            f"Pending entry watcher started (every {interval}s; breakout queues every {breakout_interval}s)."
+        )
         while not self._stop.is_set():
             try:
-                await asyncio.sleep(interval)
+                sleep_for = breakout_interval
+                if self.multi_account.any_active() and self._is_broker_window_open_ist():
+                    any_pending = False
+                    any_breakout = False
+                    for rt in self.multi_account.enabled_runtimes().values():
+                        pending_items = await asyncio.to_thread(rt.trader._load_pending)
+                        if pending_items:
+                            any_pending = True
+                        if await asyncio.to_thread(rt.trader.pending_needs_fast_poll):
+                            any_breakout = True
+                    if any_breakout or not any_pending:
+                        sleep_for = breakout_interval
+                    else:
+                        sleep_for = interval
+                await asyncio.sleep(sleep_for)
                 if not self.multi_account.any_active():
                     continue
                 if not self._is_broker_window_open_ist():

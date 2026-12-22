@@ -169,6 +169,7 @@ class Config:
     # When LTP is outside the signal entry_range, queue and retry instead of permanently skipping
     ENTRY_QUEUE_ENABLED = os.getenv("ENTRY_QUEUE_ENABLED", "true").lower() == "true"
     ENTRY_QUEUE_POLL_SEC = int(os.getenv("ENTRY_QUEUE_POLL_SEC", "30"))
+    ENTRY_BREAKOUT_POLL_SEC = max(5, int(os.getenv("ENTRY_BREAKOUT_POLL_SEC", "5")))
     ENTRY_QUEUE_MAX_WAIT_MIN = int(os.getenv("ENTRY_QUEUE_MAX_WAIT_MIN", "240"))
     SIZE_ADVISORY_TTL_SEC = max(60, int(os.getenv("SIZE_ADVISORY_TTL_SEC", "900")))
 
@@ -184,11 +185,9 @@ class Config:
     SIGNAL_CATCHUP_ENTRY_MAX_AGE_MIN = max(5, int(os.getenv("SIGNAL_CATCHUP_ENTRY_MAX_AGE_MIN", "20")))
     SIGNAL_CATCHUP_LIMIT = max(10, int(os.getenv("SIGNAL_CATCHUP_LIMIT", "40")))
     TELEGRAM_HTTP_RETRIES = max(1, int(os.getenv("TELEGRAM_HTTP_RETRIES", "3")))
-    # Simple BUY chase policy: if LTP is above range max, allow market entry only when
-    # reward:risk at current LTP is >= CHASE_MIN_RR; otherwise place LIMIT at RR=CHASE_MIN_RR price.
+    # Kept for deploy compatibility. BUY chase now uses the channel T1 ceiling, not R:R.
     CHASE_MIN_RR = max(0.0, float(os.getenv("CHASE_MIN_RR", "1.0")))
-    # Which parsed target to use for chase R:R math (1-based index into target ladder).
-    # Example: 1 -> T1, 2 -> T2, 3 -> T3. Falls back to T1 when unavailable.
+    # Kept for deploy compatibility. BUY chase no longer selects a target by this index.
     CHASE_RR_TARGET_INDEX = min(3, max(1, int(os.getenv("CHASE_RR_TARGET_INDEX", "1"))))
 
     # Active-trade reconciliation watcher (broker positions vs local active_trades.json)

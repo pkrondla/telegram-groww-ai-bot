@@ -4380,7 +4380,7 @@ class Trader:
                         out[k] = float(out.get(k) or 0)
                     except Exception:
                         out[k] = 0.0
-            for k in ("entry_avg_price",):
+            for k in ("entry_avg_price", "runner_peak_ltp"):
                 if k in out:
                     try:
                         out[k] = float(out.get(k) or 0)
@@ -5311,7 +5311,10 @@ class Trader:
         if not raw.strip():
             return 0
         upper = raw.upper()
-        if not re.search(r"\bHITS?\b", upper) and "TGT DONE" not in upper and "TARGET DONE" not in upper:
+        hit_or_done = bool(
+            re.search(r"\b(?:HITS?|DONE|ACHIEVED|REACHED)\b", upper)
+        )
+        if not hit_or_done:
             if not re.search(r"\b(?:1ST|FIRST|2ND|SECOND)\s+(?:TGT|TARGET)\b", upper):
                 return 0
         if re.search(r"\b(?:TARGET|TGT|T)\s*3\b", upper) or re.search(r"\b(?:3RD|THIRD)\s+(?:TGT|TARGET)\b", upper):
@@ -5319,6 +5322,9 @@ class Trader:
         if re.search(r"\b(?:TARGET|TGT|T)\s*2\b", upper) or re.search(r"\b(?:2ND|SECOND)\s+(?:TGT|TARGET)\b", upper):
             return 2
         if re.search(r"\b(?:TARGET|TGT|T)\s*1\b", upper) or re.search(r"\b(?:1ST|FIRST)\s+(?:TGT|TARGET)\b", upper):
+            return 1
+        # "TARGET DONE" / "TGT DONE" with no index still means the first milestone.
+        if re.search(r"\b(?:TARGETS?|TGT)\s+DONE\b", upper):
             return 1
         return 0
 
@@ -5406,11 +5412,22 @@ class Trader:
         if observed <= 0 and int(forced_touch or 0) <= 0:
             observed = self._ltp_for_runner(resolved, current, position)
 
+        peak = float(self._num_or(current.get("runner_peak_ltp"), 0.0))
+        if observed > peak:
+            peak = observed
+            current["runner_peak_ltp"] = peak
+            try:
+                self._update_active_trade_levels(resolved, runner_peak_ltp=peak)
+            except Exception as e:
+                logger.debug(f"[RUNNER] {resolved}: could not persist peak LTP {peak}: {e}")
+
         touch = int(forced_touch or 0)
-        if observed > 0:
-            if observed + 1e-9 >= float(targets[0]):
+        # Use the session peak so a brief T1/T2 tag still locks after LTP retraces.
+        effective = peak if peak > 0 else observed
+        if effective > 0:
+            if effective + 1e-9 >= float(targets[0]):
                 touch = max(touch, 1)
-            if len(targets) >= 3 and observed + 1e-9 >= float(targets[1]):
+            if len(targets) >= 3 and effective + 1e-9 >= float(targets[1]):
                 touch = max(touch, 2)
         if touch <= 0:
             return None
@@ -5509,6 +5526,7 @@ class Trader:
         sl_true: float | None = None,
         vol_sl_drop_done_for: str | None = None,
         vol_sl_rearm_done_for: str | None = None,
+        runner_peak_ltp: float | None = None,
     ):
         trades = self._load_active_trades()
         key = self._lookup_key(symbol, trades)
@@ -5547,7 +5565,13 @@ class Trader:
             rec["vol_sl_drop_done_for"] = str(vol_sl_drop_done_for or "").strip()
         if vol_sl_rearm_done_for is not None:
             rec["vol_sl_rearm_done_for"] = str(vol_sl_rearm_done_for or "").strip()
-        if isinstance(rec.get("protection_plan_legs"), list):
+        if runner_peak_ltp is not None:
+            rec["runner_peak_ltp"] = float(runner_peak_ltp)
+        protection_changed = any(
+            value is not None
+            for value in (stop_loss, target, sl_true, vol_sl_drop_done_for, vol_sl_rearm_done_for)
+        )
+        if protection_changed and isinstance(rec.get("protection_plan_legs"), list):
             rec["protection_plan_version"] = max(1, int(self._num_or(rec.get("protection_plan_version"), 1))) + 1
             rec["protection_materialized_at"] = self._now_ist_iso()
         self._persist_active_trade_record(key, rec)

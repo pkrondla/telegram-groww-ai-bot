@@ -415,17 +415,24 @@ class BotListener:
                     continue
                 if not self._is_broker_window_open_ist():
                     continue
-                for account_id, rt in self.multi_account.runtimes().items():
-                    alerts = await asyncio.to_thread(rt.trader.run_single_lot_trail_tick)
-                    for alert in alerts or []:
-                        try:
-                            await self.notifier.send(f"1-lot trail [{account_id}]\n\n{alert}")
-                        except Exception as notify_err:
-                            logger.error(f"Single-lot trail notify error: {notify_err}")
+                await self._run_single_lot_trail_now()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.error(f"Single-lot trail watcher error: {e}")
+
+    async def _run_single_lot_trail_now(self):
+        if not Config.SINGLE_LOT_TRAIL_ENABLED or not Config.MULTI_TARGET_ENABLED:
+            return
+        if not self._is_broker_window_open_ist():
+            return
+        for account_id, rt in self.multi_account.runtimes().items():
+            alerts = await asyncio.to_thread(rt.trader.run_single_lot_trail_tick)
+            for alert in alerts or []:
+                try:
+                    await self.notifier.send(f"1-lot trail [{account_id}]\n\n{alert}")
+                except Exception as notify_err:
+                    logger.error(f"Single-lot trail notify error: {notify_err}")
 
     async def _active_trade_reconciler(self):
         if not Config.ACTIVE_RECONCILE_ENABLED:
@@ -1638,6 +1645,12 @@ class BotListener:
         logger.info(f"[STAGE 1] child : {child_text[:200]}")
         if is_reply:
             logger.info(f"[STAGE 1] parent: {parent_text[:200]}")
+
+        # Sample LTP before the 1-3s parser so a brief T1 print can still lock SL.
+        try:
+            await self._run_single_lot_trail_now()
+        except Exception as trail_err:
+            logger.warning(f"[RUNNER] Immediate channel trail check failed: {trail_err}")
 
         # --- Stage 2: AI Parser (off event loop — OpenAI call can take 1-3s) ---
         signal = await asyncio.to_thread(

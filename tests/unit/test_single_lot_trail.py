@@ -86,12 +86,14 @@ def _trader_with_book(rec: dict) -> Trader:
             current["oco_legs"] = kwargs["oco_legs"]
         book[SYMBOL] = current
 
-    def _levels(symbol, stop_loss=None, target=None, sl_true=None, **_kwargs):
+    def _levels(symbol, stop_loss=None, target=None, sl_true=None, runner_peak_ltp=None, **_kwargs):
         current = dict(book.get(SYMBOL) or {})
         if stop_loss is not None:
             current["stop_loss"] = float(stop_loss)
         if sl_true is not None:
             current["sl_true"] = float(sl_true)
+        if runner_peak_ltp is not None:
+            current["runner_peak_ltp"] = float(runner_peak_ltp)
         book[SYMBOL] = current
 
     t._save_active_trade = _save
@@ -109,6 +111,9 @@ class TestChannelHitIndex:
 
     def test_first_target_done(self):
         assert Trader._channel_target_hit_index("1st tgt done") == 1
+
+    def test_target_1_done_channel_wording(self):
+        assert Trader._channel_target_hit_index("TARGET 1 DONE 🎯🎯🎯") == 1
 
     def test_plain_ladder_is_not_a_hit(self):
         assert Trader._channel_target_hit_index("TARGET: 213 / 230 / 255") == 0
@@ -168,3 +173,19 @@ class TestSingleLotRunnerLock:
         t = _trader_with_book(rec)
         assert t._is_single_lot_runner(rec) is False
         assert t.sync_single_lot_runner_for_symbol(SYMBOL, rec=rec, ltp=220.0) is None
+
+    def test_peak_ltp_locks_after_t1_retraces(self):
+        rec = _runner_rec(targets=[75.0, 95.0, 105.0], sl=45.0, entry=65.0)
+        rec["runner_peak_ltp"] = 75.0
+        t = _trader_with_book(rec)
+        msg = t.sync_single_lot_runner_for_symbol(SYMBOL, rec=rec, ltp=70.0)
+        assert msg and "T1 reached" in msg
+        assert t._book[SYMBOL]["sl_progress_stage"] == "T1_TOUCHED"
+        assert t._book[SYMBOL]["sl_true"] == 65.0
+
+    def test_below_t1_records_peak_without_locking(self):
+        rec = _runner_rec(targets=[75.0, 95.0, 105.0], sl=45.0, entry=65.0)
+        t = _trader_with_book(rec)
+        assert t.sync_single_lot_runner_for_symbol(SYMBOL, rec=rec, ltp=72.0) is None
+        assert t._book[SYMBOL]["runner_peak_ltp"] == 72.0
+        assert t._book[SYMBOL]["sl_progress_stage"] == "NONE"

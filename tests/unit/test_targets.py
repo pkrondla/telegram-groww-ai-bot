@@ -176,6 +176,12 @@ class TestHasTargetHitPhrase:
     def test_laurus_channel_update_is_hit(self):
         assert Assistant._has_target_hit_phrase(LAURUS_TARGET_HIT_TSL_AT_COST) is True
 
+    def test_target_1_done_is_hit(self):
+        assert Assistant._has_target_hit_phrase("TARGET 1 DONE 🎯🎯🎯") is True
+
+    def test_t1_done_shorthand_is_hit(self):
+        assert Assistant._has_target_hit_phrase("T1 DONE") is True
+
 
 class TestTrailSlAtCost:
     """Channel phrase 'TSL AT COST 35' must trail, not reconcile."""
@@ -247,3 +253,35 @@ class TestTrailSlAtCost:
         assert raw is not None
         assert raw["action"] == "RECONCILE"
         assert float(raw.get("stop_loss") or 0) == 0.0
+
+    def test_standalone_target_1_done_binds_unique_active(self):
+        a = Assistant()
+        a._llm_parse_forced = MagicMock(side_effect=AssertionError("standalone T1 done should skip LLM"))
+        child = "TARGET 1 DONE 🎯🎯🎯"
+        raw = a.parse_signal(
+            {
+                "is_reply": False,
+                "parent_text": "",
+                "child_text": child,
+                "full_text": child,
+            }
+        )
+        assert raw is not None
+        assert raw["action"] == "RECONCILE"
+        assert raw.get("bind_unique_active") is True
+        assert not raw.get("stock")
+
+    def test_reply_target_1_done_still_reconciles(self):
+        a = Assistant()
+        a._llm_parse_forced = MagicMock(return_value=dict(LAURUS_FORCED_LLM))
+        child = "TARGET 1 DONE 🎯🎯🎯"
+        raw = a.parse_signal(
+            {
+                "is_reply": True,
+                "parent_text": "NIFTY 22 DEC 25300 PE\nBuy above 65",
+                "child_text": child,
+                "full_text": f"[CONTEXT: NIFTY 22 DEC 25300 PE\nBuy above 65] {child}",
+            }
+        )
+        assert raw is not None
+        assert raw["action"] == "RECONCILE"

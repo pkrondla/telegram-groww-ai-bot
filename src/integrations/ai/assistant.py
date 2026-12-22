@@ -216,6 +216,23 @@ class Assistant:
         "T1 HITS",
         "T2 HIT",
         "T2 HITS",
+        "TARGET DONE",
+        "TGT DONE",
+        "TARGET 1 DONE",
+        "TARGET 2 DONE",
+        "TARGET 3 DONE",
+        "TARGET1 DONE",
+        "TARGET2 DONE",
+        "TARGET3 DONE",
+        "T1 DONE",
+        "T2 DONE",
+        "T3 DONE",
+        "TARGET 1 ACHIEVED",
+        "TARGET 2 ACHIEVED",
+        "TARGET 3 ACHIEVED",
+        "T1 ACHIEVED",
+        "T2 ACHIEVED",
+        "T3 ACHIEVED",
     )
     _ACK_ONLY_TOKENS = frozenset(
         {
@@ -709,7 +726,7 @@ class Assistant:
             # These contain a HIT / HITS token and are informational, not a price
             # ladder directive.  Accepting them would parse ordinal indices (1, 2)
             # as target prices and corrupt UPDATE_TGT / BUY ladders.
-            if re.search(r"\bHIT(?:S)?\b", rest, re.IGNORECASE):
+            if re.search(r"\b(?:HIT(?:S)?|DONE|ACHIEVED|REACHED)\b", rest, re.IGNORECASE):
                 continue
             # Ignore "2X/3X" style RR multipliers often written after targets, e.g.
             # "TARGETS : 26, 48 [2X,3X]".
@@ -766,8 +783,13 @@ class Assistant:
         for phrase in cls._TARGET_HIT_PHRASES:
             if phrase in n:
                 return True
-        # Also handle "TARGET 1 ... HIT" style with emojis/punctuation between words.
-        return bool(re.search(r"\b(?:TARGET|TGT|T[12])\s*1?\b.*\bHIT(?:S)?\b", n))
+        # Also handle "TARGET 1 ... HIT/DONE" style with emojis/punctuation between words.
+        return bool(
+            re.search(
+                r"\b(?:TARGETS?|TGT|T[123])\b.*\b(?:HIT(?:S)?|DONE|ACHIEVED|REACHED)\b",
+                n,
+            )
+        )
 
     @staticmethod
     def _has_option_hint(text: str) -> bool:
@@ -1669,16 +1691,25 @@ Rules:
                     logger.info("[STAGE 2] Expiry correction: could not resolve instrument from parent — ignoring.")
                     return None
 
-        # Target-update detection: must be a reply and tail must match a known phrase.
+        # Target-hit detection. Replies use parent context; standalone channel posts
+        # such as "TARGET 1 DONE" bind to the unique active trade on this channel.
         # Runs BEFORE exit/trail detection to prevent the LLM ignoring it as commentary.
-        if has_context and tail.strip():
+        hit_scan = tail if (has_context and tail.strip()) else (child_text or text)
+        if hit_scan.strip() and not (
+            not has_context and self._has_fresh_entry_call(hit_scan)
+        ):
             # Check for forced intent on the TAIL only (not full text which includes the
             # parent context).  A trail phrase in the parent (e.g. "TSL TO 202.5") must
             # not suppress RECONCILE when the child is a pure target-hit like
             # "TARGET 2 : 374 HITS".  A child that itself trails ("TSL AT COST 35")
             # must still take TRAIL_SL so the broker stop is updated.
-            if self._has_target_hit_phrase(tail) and not self._detect_forced_intent(tail, tail):
+            if self._has_target_hit_phrase(hit_scan) and not self._detect_forced_intent(hit_scan, hit_scan):
                 logger.info("[STAGE 2] Deterministic intent: RECONCILE (target hit without exit/trail).")
+                if not has_context and not self._has_option_hint(hit_scan):
+                    return self._or_book_bind(
+                        "RECONCILE",
+                        reason="standalone target-hit had no instrument",
+                    )
                 data = self._llm_parse_forced(
                     text,
                     "TRAIL_SL",
@@ -1692,7 +1723,10 @@ Rules:
                     data["target"] = 0
                     data = self._apply_alias_to_data(data)
                     data = self._apply_symbol_factory(data)
-                    logger.info(f"[STAGE 2] Signal ready: RECONCILE {data.get('stock')} (target-hit reply).")
+                    logger.info(
+                        f"[STAGE 2] Signal ready: RECONCILE {data.get('stock')} "
+                        f"(target-hit {'reply' if has_context else 'post'})."
+                    )
                     return data
                 return self._or_book_bind("RECONCILE", reason="target-hit parent had no instrument")
 

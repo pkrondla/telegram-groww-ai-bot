@@ -1300,10 +1300,26 @@ class Assistant:
         return None
 
     @classmethod
+    def _is_buy_above_band_text(cls, text: str) -> bool:
+        """True for 'Buy above 60-65': floor is the low, fills in-band or above the high."""
+        raw = str(text or "")
+        if not raw.strip():
+            return False
+        return bool(
+            re.search(
+                rf"\b(?:BUY\s+)?ABOVE\s+{cls._RANGE_PAIR}",
+                raw,
+                re.IGNORECASE,
+            )
+        )
+
+    @classmethod
     def _is_breakout_entry_text(cls, text: str) -> bool:
         raw = str(text or "")
         if not raw.strip():
             return False
+        if cls._is_buy_above_band_text(raw):
+            return True
         if cls._extract_stated_entry_range(raw):
             return False
         return bool(re.search(cls._SINGLE_ABOVE, raw, re.IGNORECASE))
@@ -1396,12 +1412,12 @@ class Assistant:
         if action != "BUY":
             data["entry_style"] = str(data.get("entry_style") or "RANGE").upper() or "RANGE"
             return data
-        if self._extract_stated_entry_range(source_text):
-            data["entry_style"] = "RANGE"
-            logger.info("[STAGE 2] Entry style: RANGE (two-sided entry band).")
-        elif self._is_breakout_entry_text(source_text):
+        if self._is_buy_above_band_text(source_text) or self._is_breakout_entry_text(source_text):
             data["entry_style"] = "BREAKOUT"
             logger.info("[STAGE 2] Entry style: BREAKOUT (buy-above / breakout trigger).")
+        elif self._extract_stated_entry_range(source_text):
+            data["entry_style"] = "RANGE"
+            logger.info("[STAGE 2] Entry style: RANGE (two-sided entry band).")
         else:
             data["entry_style"] = str(data.get("entry_style") or "RANGE").upper() or "RANGE"
         return data
@@ -2134,7 +2150,8 @@ entry_range:
   - Array [min, max] as numbers.
   - "CMP 38-42", "AT 38-42", "@ 38-42", "38 TO 42" all map to [38.0, 42.0].
   - "Buy above 190" / "BUY ABOVE 190" maps to [190.0, 190.0]. Never leave max as 0.
-  - "Buy above 400-410" / "400 to 410 range" is a RANGE, not a breakout. Map to [400.0, 410.0].
+  - "Buy above 60-65" maps to [60.0, 65.0] and is a buy-above floor: fill in 60-65 or above 65, wait below 60.
+  - "400 to 410 range" / "CMP 38-42" is a closed RANGE. Map to [400.0, 410.0] / [38.0, 42.0].
   - Use [0, 0] for EXIT_ALL, TRAIL_SL, and RESTORE_SL.
 
 stop_loss:

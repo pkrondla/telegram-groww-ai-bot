@@ -3977,15 +3977,14 @@ class Trader:
             for key in ("raw_child_text", "raw_parent_text", "source_text")
         )
         if re.search(
-            r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?\s*(?:[-–—/]|TO)\s*\d+"
-            r"|\b\d+(?:\.\d+)?\s*(?:[-–—/]|TO)\s*\d+(?:\.\d+)?\s+RANGE\b",
+            r"\b\d+(?:\.\d+)?\s*(?:[-–—/]|TO)\s*\d+(?:\.\d+)?\s+RANGE\b",
             blob,
             re.IGNORECASE,
         ):
             return False
         return bool(
             re.search(
-                r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?(?!\s*(?:[-–—/]|TO)\s*\d)",
+                r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?",
                 blob,
                 re.IGNORECASE,
             )

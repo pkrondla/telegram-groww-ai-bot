@@ -66,11 +66,15 @@ class TestParserGuards(unittest.TestCase):
     def test_buy_above_is_breakout(self):
         self.assertTrue(Assistant._is_breakout_entry_text("NIFTY 22 DEC 25700 PE\nBuy above 170"))
         self.assertFalse(Assistant._is_breakout_entry_text("CMP 38-42\nSL 22"))
-        self.assertFalse(
+        self.assertTrue(
             Assistant._is_breakout_entry_text(
                 "SENSEX 82800 CE\nBuy above  400-410\nTARGET: 430/460/500\nSL: 360"
             )
         )
+        self.assertTrue(
+            Assistant._is_buy_above_band_text("NIFTY 22 DEC 25350 CE\nBuy above  60-65")
+        )
+        self.assertFalse(Assistant._is_buy_above_band_text("CMP 60-65\nSL 45"))
         self.assertEqual(
             Assistant._extract_stated_entry_range(
                 "SENSEX 82800 CE\nBuy above  400-410\nTARGET: 430/460/500\nSL: 360"
@@ -118,7 +122,7 @@ class TestParserGuards(unittest.TestCase):
         self.assertEqual(parsed["entry_style"], "BREAKOUT")
         self.assertEqual(parsed["targets"], [180.0, 200.0, 220.0])
 
-    def test_parse_buy_above_range_is_not_breakout(self):
+    def test_parse_buy_above_range_is_breakout_floor(self):
         a = Assistant()
         a._call_openai = MagicMock(
             return_value={
@@ -146,7 +150,7 @@ class TestParserGuards(unittest.TestCase):
             }
         )
         self.assertIsNotNone(parsed)
-        self.assertEqual(parsed["entry_style"], "RANGE")
+        self.assertEqual(parsed["entry_style"], "BREAKOUT")
         self.assertEqual(float(parsed["buy_range_min"]), 400.0)
         self.assertEqual(float(parsed["buy_range_max"]), 410.0)
         self.assertEqual(parsed["targets"], [430.0, 460.0, 500.0])
@@ -219,6 +223,16 @@ class TestParserGuards(unittest.TestCase):
         data = a._apply_entry_style({"action": "BUY"}, "Buy above 155")
         self.assertEqual(data["entry_style"], "BREAKOUT")
 
+    def test_apply_entry_style_buy_above_band_is_breakout(self):
+        a = Assistant()
+        data = a._apply_entry_style({"action": "BUY"}, "Buy above 60-65")
+        self.assertEqual(data["entry_style"], "BREAKOUT")
+
+    def test_apply_entry_style_plain_band_stays_range(self):
+        a = Assistant()
+        data = a._apply_entry_style({"action": "BUY"}, "CMP 60-65")
+        self.assertEqual(data["entry_style"], "RANGE")
+
 
 class TestBreakoutEntry(unittest.TestCase):
     def test_below_trigger_queues_and_does_not_limit(self):
@@ -270,6 +284,51 @@ class TestBreakoutEntry(unittest.TestCase):
                 205.5,
             )
         )
+
+    def test_buy_above_band_ready_in_band_or_above_high(self):
+        t = _trader()
+        trade = {
+            "action": "BUY",
+            "entry_style": "BREAKOUT",
+            "entry_range": [60.0, 65.0],
+            "stop_loss": 45.0,
+            "target": 75.0,
+            "targets": [75.0, 95.0, 110.0],
+        }
+        self.assertFalse(t._ltp_ready_for_entry(trade, 58.0))
+        self.assertTrue(t._ltp_ready_for_entry(trade, 62.0))
+        self.assertTrue(t._ltp_ready_for_entry(trade, 67.5))
+        self.assertFalse(t._ltp_ready_for_entry(trade, 75.0))
+
+    def test_execute_buy_above_band_enters_when_ltp_above_high(self):
+        t = _trader()
+        t.place_entry_orders = True
+        t._resolve_option_instrument = MagicMock(
+            return_value=("NSE", "NIFTY26D2225350CE", "FNO", {"lot_size": 65})
+        )
+        t._extract_lot_size = MagicMock(return_value=65)
+        t._compute_order_quantity = MagicMock(return_value=65)
+        t._fetch_ltp = MagicMock(return_value=67.5)
+        t._queue_single = MagicMock(return_value="QUEUED")
+        t._place_limit_and_queue = MagicMock(return_value="LIMIT")
+        t._finalize_option_order = MagicMock(return_value="FILLED")
+        msg = t._execute_option_entry(
+            {
+                "action": "BUY",
+                "stock": "NIFTY26D2225350CE",
+                "trading_symbol": "NIFTY26D2225350CE",
+                "entry_style": "BREAKOUT",
+                "entry_range": [60.0, 65.0],
+                "stop_loss": 45.0,
+                "target": 75.0,
+                "targets": [75.0, 95.0, 110.0],
+                "signal_channel_id": CHANNEL,
+            }
+        )
+        self.assertEqual(msg, "FILLED")
+        t._finalize_option_order.assert_called_once()
+        t._place_limit_and_queue.assert_not_called()
+        t._queue_single.assert_not_called()
 
     def test_execute_breakout_below_trigger_queues(self):
         t = _trader()

@@ -1243,26 +1243,57 @@ class Assistant:
         data["buy_range_max"] = float(data.get("entry_range", [0, 0])[1])
         return data
 
+    _RANGE_PAIR = r"(\d+(?:\.\d+)?)\s*(?:[-–—/]|TO)\s*(\d+(?:\.\d+)?)"
+    _SINGLE_ABOVE = (
+        r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?(?!\s*(?:[-–—/]|TO)\s*\d)"
+        r"|\bBREAK(?:OUT)?\s+(?:ABOVE\s+)?\d+(?:\.\d+)?(?!\s*(?:[-–—/]|TO)\s*\d)"
+    )
+
+    @classmethod
+    def _extract_stated_entry_range(cls, text: str) -> tuple[float, float] | None:
+        """Return a two-sided entry band from the channel text, ignoring target/SL lines."""
+        raw = str(text or "")
+        if not raw.strip():
+            return None
+        patterns = (
+            rf"\b(?:BUY\s+)?ABOVE\s+{cls._RANGE_PAIR}",
+            rf"\bCMP\s+{cls._RANGE_PAIR}",
+            rf"\b{cls._RANGE_PAIR}\s+RANGE\b",
+            rf"\bBUY\s+(?:AT\s+|BETWEEN\s+)?{cls._RANGE_PAIR}",
+        )
+        for line in raw.splitlines() or [raw]:
+            if re.search(r"\b(?:TARGET|TGT|SL|STOP\s*LOSS)\b", line, re.IGNORECASE):
+                continue
+            for pattern in patterns:
+                match = re.search(pattern, line, re.IGNORECASE)
+                if not match:
+                    continue
+                try:
+                    first = float(match.group(1))
+                    second = float(match.group(2))
+                except (TypeError, ValueError):
+                    continue
+                if first > 0 and second > 0:
+                    return (min(first, second), max(first, second))
+        return None
+
     @classmethod
     def _is_breakout_entry_text(cls, text: str) -> bool:
         raw = str(text or "")
         if not raw.strip():
             return False
-        return bool(
-            re.search(
-                r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?\b|\bBREAK(?:OUT)?\s+(?:ABOVE\s+)?\d+(?:\.\d+)?\b",
-                raw,
-                re.IGNORECASE,
-            )
-        )
+        if cls._extract_stated_entry_range(raw):
+            return False
+        return bool(re.search(cls._SINGLE_ABOVE, raw, re.IGNORECASE))
 
     @classmethod
     def _extract_breakout_trigger(cls, text: str) -> float | None:
         raw = str(text or "")
-        if not raw.strip():
+        if not raw.strip() or cls._extract_stated_entry_range(raw):
             return None
         match = re.search(
-            r"\b(?:BUY\s+)?ABOVE\s+(\d+(?:\.\d+)?)\b|\bBREAK(?:OUT)?\s+(?:ABOVE\s+)?(\d+(?:\.\d+)?)\b",
+            r"\b(?:BUY\s+)?ABOVE\s+(\d+(?:\.\d+)?)(?!\s*(?:[-–—/]|TO)\s*\d)"
+            r"|\bBREAK(?:OUT)?\s+(?:ABOVE\s+)?(\d+(?:\.\d+)?)(?!\s*(?:[-–—/]|TO)\s*\d)",
             raw,
             re.IGNORECASE,
         )
@@ -1276,10 +1307,30 @@ class Assistant:
         return price if price > 0 else None
 
     def _repair_breakout_entry_range(self, data: dict, source_text: str) -> dict:
-        """Fill a missing/invalid BUY range from 'Buy above X' in the raw message."""
+        """Fill BUY range from the channel text: two-sided band first, then 'Buy above X'."""
         if not isinstance(data, dict):
             return data
         if str(data.get("action") or "").upper() != "BUY":
+            return data
+        stated = self._extract_stated_entry_range(source_text)
+        if stated:
+            low, high = stated
+            current = data.get("entry_range")
+            already = False
+            try:
+                already = (
+                    isinstance(current, list)
+                    and len(current) >= 2
+                    and float(current[0]) == low
+                    and float(current[1]) == high
+                )
+            except (TypeError, ValueError):
+                already = False
+            if not already:
+                data["entry_range"] = [low, high]
+                logger.info(
+                    f"[STAGE 2] Repaired range entry_range from message: [{low}, {high}]"
+                )
             return data
         trigger = self._extract_breakout_trigger(source_text)
         if not trigger:
@@ -1323,7 +1374,10 @@ class Assistant:
         if action != "BUY":
             data["entry_style"] = str(data.get("entry_style") or "RANGE").upper() or "RANGE"
             return data
-        if self._is_breakout_entry_text(source_text):
+        if self._extract_stated_entry_range(source_text):
+            data["entry_style"] = "RANGE"
+            logger.info("[STAGE 2] Entry style: RANGE (two-sided entry band).")
+        elif self._is_breakout_entry_text(source_text):
             data["entry_style"] = "BREAKOUT"
             logger.info("[STAGE 2] Entry style: BREAKOUT (buy-above / breakout trigger).")
         else:
@@ -2046,6 +2100,7 @@ entry_range:
   - Array [min, max] as numbers.
   - "CMP 38-42", "AT 38-42", "@ 38-42", "38 TO 42" all map to [38.0, 42.0].
   - "Buy above 190" / "BUY ABOVE 190" maps to [190.0, 190.0]. Never leave max as 0.
+  - "Buy above 400-410" / "400 to 410 range" is a RANGE, not a breakout. Map to [400.0, 410.0].
   - Use [0, 0] for EXIT_ALL, TRAIL_SL, and RESTORE_SL.
 
 stop_loss:

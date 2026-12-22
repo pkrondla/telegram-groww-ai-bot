@@ -66,6 +66,17 @@ class TestParserGuards(unittest.TestCase):
     def test_buy_above_is_breakout(self):
         self.assertTrue(Assistant._is_breakout_entry_text("NIFTY 22 DEC 25700 PE\nBuy above 170"))
         self.assertFalse(Assistant._is_breakout_entry_text("CMP 38-42\nSL 22"))
+        self.assertFalse(
+            Assistant._is_breakout_entry_text(
+                "SENSEX 82800 CE\nBuy above  400-410\nTARGET: 430/460/500\nSL: 360"
+            )
+        )
+        self.assertEqual(
+            Assistant._extract_stated_entry_range(
+                "SENSEX 82800 CE\nBuy above  400-410\nTARGET: 430/460/500\nSL: 360"
+            ),
+            (400.0, 410.0),
+        )
 
     def test_repair_buy_above_fills_missing_max(self):
         a = Assistant()
@@ -106,6 +117,39 @@ class TestParserGuards(unittest.TestCase):
         self.assertEqual(float(parsed["buy_range_min"]), 170.0)
         self.assertEqual(parsed["entry_style"], "BREAKOUT")
         self.assertEqual(parsed["targets"], [180.0, 200.0, 220.0])
+
+    def test_parse_buy_above_range_is_not_breakout(self):
+        a = Assistant()
+        a._call_openai = MagicMock(
+            return_value={
+                "is_trade": True,
+                "action": "BUY",
+                "official_symbol": "SENSEX",
+                "stock": "SENSEX",
+                "strike": "82800",
+                "option_type": "CE",
+                "expiry_day": "01",
+                "expiry_month": "DEC",
+                "expiry_year": "2026",
+                "entry_range": [400.0, 400.0],
+                "stop_loss": 360.0,
+                "target": 430.0,
+            }
+        )
+        text = "SENSEX 82800 CE\nBuy above  400-410\nTARGET: 430/460/500\nSL: 360"
+        parsed = a.parse_signal(
+            {
+                "is_reply": False,
+                "parent_text": "",
+                "child_text": text,
+                "full_text": text,
+            }
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["entry_style"], "RANGE")
+        self.assertEqual(float(parsed["buy_range_min"]), 400.0)
+        self.assertEqual(float(parsed["buy_range_max"]), 410.0)
+        self.assertEqual(parsed["targets"], [430.0, 460.0, 500.0])
 
     def test_scoreboard_question_is_not_exit(self):
         text = "How many traders booked profit in 25500 ce trade\n\n@Anyqueries"
@@ -372,31 +416,51 @@ class TestBreakoutEntry(unittest.TestCase):
         self.assertTrue(any("SKIP BUY" in msg for msg in skipped))
         self.assertEqual(t._load_pending(), [])
 
-    def test_range_buy_chases_below_t1_without_rr(self):
+    def test_range_buy_waits_outside_band(self):
         t = _trader()
-        ready = t._ltp_ready_for_entry(
+        trade = {
+            "action": "BUY",
+            "entry_style": "RANGE",
+            "entry_range": [400.0, 410.0],
+            "stop_loss": 360.0,
+            "target": 430.0,
+            "targets": [430.0, 460.0, 500.0],
+        }
+        self.assertFalse(t._ltp_ready_for_entry(trade, 780.0))
+        self.assertTrue(t._ltp_ready_for_entry(trade, 405.0))
+        self.assertIsNone(t._pending_skip_reason(trade, "SENSEX26DEC82800CE", 780.0))
+
+    def test_execute_range_above_max_waits_instead_of_skip(self):
+        t = _trader()
+        t.place_entry_orders = True
+        t._resolve_option_instrument = MagicMock(
+            return_value=("BSE", "SENSEX26DEC82800CE", "FNO", {"lot_size": 20})
+        )
+        t._extract_lot_size = MagicMock(return_value=20)
+        t._compute_order_quantity = MagicMock(return_value=20)
+        t._fetch_ltp = MagicMock(return_value=780.0)
+        t._queue_single = MagicMock(return_value="QUEUED")
+        t._place_limit_and_queue = MagicMock(return_value="LIMIT")
+        t._finalize_option_order = MagicMock(return_value="FILLED")
+        Config.ENTRY_QUEUE_ENABLED = True
+        Config.ENTRY_SINGLE_LIMIT_ORDER = False
+        msg = t._execute_option_entry(
             {
                 "action": "BUY",
+                "stock": "SENSEX26DEC82800CE",
+                "trading_symbol": "SENSEX26DEC82800CE",
                 "entry_style": "RANGE",
-                "entry_range": [38.0, 42.0],
-                "stop_loss": 30.0,
-                "target": 60.0,
-            },
-            50.0,
+                "entry_range": [400.0, 410.0],
+                "stop_loss": 360.0,
+                "target": 430.0,
+                "targets": [430.0, 460.0, 500.0],
+                "signal_channel_id": CHANNEL,
+            }
         )
-        self.assertTrue(ready)
-        self.assertFalse(
-            t._ltp_ready_for_entry(
-                {
-                    "action": "BUY",
-                    "entry_style": "RANGE",
-                    "entry_range": [38.0, 42.0],
-                    "stop_loss": 30.0,
-                    "target": 60.0,
-                },
-                60.0,
-            )
-        )
+        self.assertEqual(msg, "QUEUED")
+        t._queue_single.assert_called_once()
+        t._finalize_option_order.assert_not_called()
+        Config.ENTRY_SINGLE_LIMIT_ORDER = True
 
 
 class TestChannelZeroLookup(unittest.TestCase):

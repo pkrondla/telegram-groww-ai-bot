@@ -3970,11 +3970,26 @@ class Trader:
         style = str(data.get("entry_style") or "").upper().strip()
         if style == "BREAKOUT":
             return True
+        if style == "RANGE":
+            return False
         blob = " ".join(
             str(data.get(key) or "")
             for key in ("raw_child_text", "raw_parent_text", "source_text")
         )
-        return bool(re.search(r"\b(?:BUY\s+)?ABOVE\s+\d+", blob, re.IGNORECASE))
+        if re.search(
+            r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?\s*(?:[-–—/]|TO)\s*\d+"
+            r"|\b\d+(?:\.\d+)?\s*(?:[-–—/]|TO)\s*\d+(?:\.\d+)?\s+RANGE\b",
+            blob,
+            re.IGNORECASE,
+        ):
+            return False
+        return bool(
+            re.search(
+                r"\b(?:BUY\s+)?ABOVE\s+\d+(?:\.\d+)?(?!\s*(?:[-–—/]|TO)\s*\d)",
+                blob,
+                re.IGNORECASE,
+            )
+        )
 
     def _breakout_entry_bounds(self, trade_data: dict) -> tuple[float, float] | None:
         low = self._range_low(trade_data)
@@ -4003,20 +4018,14 @@ class Trader:
         if not ltp:
             return False
         action = (trade_data.get("action") or "BUY").upper()
-        if action == "BUY" and self._buy_past_first_target(trade_data, float(ltp)):
-            return False
         if action == "BUY" and self._is_breakout_entry(trade_data):
+            if self._buy_past_first_target(trade_data, float(ltp)):
+                return False
             bounds = self._breakout_entry_bounds(trade_data)
             if not bounds:
                 return False
             trigger, _cap = bounds
             return float(ltp) >= float(trigger)
-        if action == "BUY":
-            if self._ltp_in_range(trade_data, ltp):
-                return True
-            high = self._range_high(trade_data)
-            t1 = self._first_target_price(trade_data)
-            return bool(high is not None and float(ltp) > float(high) and t1 > 0 and float(ltp) < t1)
         return self._ltp_in_range(trade_data, ltp)
 
     def pending_needs_fast_poll(self) -> bool:
@@ -4042,16 +4051,14 @@ class Trader:
     def _pending_skip_reason(self, trade_data: dict, symbol: str, ltp: float) -> str | None:
         if (trade_data.get("action") or "BUY").upper() != "BUY":
             return None
+        if not self._is_breakout_entry(trade_data):
+            return None
         if not self._buy_past_first_target(trade_data, float(ltp or 0.0)):
             return None
         t1 = self._first_target_price(trade_data)
-        if self._is_breakout_entry(trade_data):
-            return (
-                f"⏭️ SKIP BUY {symbol}: breakout printed, LTP={float(ltp):.2f} "
-                f"already at/above T1={t1:.2f}."
-            )
         return (
-            f"⏭️ SKIP BUY {symbol}: LTP={float(ltp):.2f} already at/above T1={t1:.2f}."
+            f"⏭️ SKIP BUY {symbol}: breakout printed, LTP={float(ltp):.2f} "
+            f"already at/above T1={t1:.2f}."
         )
 
     def _lookup_key(self, symbol: str, trades: dict | None = None) -> str | None:
@@ -8639,26 +8646,10 @@ class Trader:
                     trade_data, exchange, found_symbol, segment, ltp=float(ltp)
                 )
 
-        if action == "BUY" and self._buy_past_first_target(trade_data, float(ltp)):
-            t1 = self._first_target_price(trade_data)
-            logger.info(f"[STAGE 4] SKIP BUY {found_symbol}: LTP {ltp} already at/above T1 {t1}.")
-            return f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} already at/above T1={t1:.2f}."
-
         if self._buy_ltp_above_range_max(trade_data, ltp):
             high = self._range_high(trade_data)
-            t1 = self._first_target_price(trade_data)
             logger.info(
-                f"[STAGE 4] LTP {ltp} > max {high} for BUY. T1={t1}."
-            )
-            if t1 > 0 and float(ltp) < t1:
-                logger.info(
-                    f"[STAGE 4] BUY chase allowed for {found_symbol}: "
-                    f"LTP {ltp} is above range max {high} and below T1 {t1}."
-                )
-                return self._finalize_option_order(trade_data, exchange, found_symbol, segment, ltp=float(ltp))
-            return (
-                f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} is above range max {high} "
-                f"and T1 is unavailable or already reached."
+                f"[STAGE 4] LTP {ltp} > range max {high} for BUY — waiting for {low}-{high}."
             )
 
         if self._sell_ltp_below_range_min(trade_data, ltp):

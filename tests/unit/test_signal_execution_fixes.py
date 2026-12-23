@@ -487,7 +487,8 @@ class TestBreakoutEntry(unittest.TestCase):
         }
         self.assertFalse(t._ltp_ready_for_entry(trade, 780.0))
         self.assertTrue(t._ltp_ready_for_entry(trade, 405.0))
-        self.assertIsNone(t._pending_skip_reason(trade, "SENSEX26DEC82800CE", 780.0))
+        self.assertIn("already at/above T1", t._pending_skip_reason(trade, "SENSEX26DEC82800CE", 780.0) or "")
+        self.assertIsNone(t._pending_skip_reason(trade, "SENSEX26DEC82800CE", 405.0))
 
     def test_execute_range_above_max_waits_instead_of_skip(self):
         t = _trader()
@@ -516,8 +517,8 @@ class TestBreakoutEntry(unittest.TestCase):
                 "signal_channel_id": CHANNEL,
             }
         )
-        self.assertEqual(msg, "QUEUED")
-        t._queue_single.assert_called_once()
+        self.assertIn("already at/above T1", str(msg))
+        t._queue_single.assert_not_called()
         t._finalize_option_order.assert_not_called()
         Config.ENTRY_SINGLE_LIMIT_ORDER = True
 

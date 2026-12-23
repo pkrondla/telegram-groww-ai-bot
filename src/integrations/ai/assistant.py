@@ -74,7 +74,6 @@ class Assistant:
         "STOP LOSS TRIGGERED",
         "BOOK PROFIT",
         "BOOKED PROFIT",
-        "BOOKED",
         "SQUARE OFF",
         "SQUARED OFF",
         "CLOSE THE TRADE",
@@ -107,10 +106,31 @@ class Assistant:
         "TSL AT",
         "TSL COST",
         "SHIFT SL",
+        "SL SHIFT",
+        "SL SHIFTED",
+        "SL MOVED",
         "SL TO",
         "SL AT",
         "UPDATE SL",
         "REVISED SL",
+    )
+    _REENTRY_PHRASES = (
+        "NEW ENTRY",
+        "TAKE NEW ENTRY",
+        "AGAIN TAKE",
+        "REENTRY",
+        "RE ENTRY",
+        "BUY AGAIN",
+        "AGAIN BUY",
+        "BUY IN SAME LEVEL",
+        "SAME LEVEL",
+    )
+    _STRATEGY_COMMENTARY_PHRASES = (
+        "TRADING RULES",
+        "GOLDEN RULE",
+        "TRAIL STRATEGY",
+        "STRATEGY USE",
+        "MUST BE USED",
     )
     # "TSL 40", "TSL TO 40", "TSL AT COST 35" — not bare "TSL" / "TSL HIT".
     _TSL_SHORTHAND_RE = re.compile(
@@ -121,7 +141,19 @@ class Assistant:
     # Allow optional COST between the verb and the price: "TSL AT COST 35".
     _TRAIL_SL_PRICE_RE = re.compile(
         r"(?:NEW\s+)?\b(?:TSL|SL|STOP\s*LOSS|STOPLOSS)\b\s*"
+        r"(?:SHIFT(?:ED)?|MOVED|CHANGE[D]?)?\s*"
         r"(?:[:=]|AT|TO)?\s*(?:COST\s+)?(\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+    _SIGNAL_SL_RE = re.compile(
+        r"\b(?:STOP\s*LOSS|STOPLOSS|SL\s*SOURCE|SOURCE|SL)\b\s*[:\-]?\s*(\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+    _EXPIRY_TOKEN_RE = re.compile(
+        r"\b(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|"
+        r"JANUARY|FEBRUARY|MARCH|APRIL|JUNE|JULY|AUGUST|SEPTEMBER|"
+        r"OCTOBER|NOVEMBER|DECEMBER)\b"
+        r"|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b",
         re.IGNORECASE,
     )
     # Volatility schedule early restore / re-arm true SL on broker (before LLM).
@@ -413,6 +445,8 @@ class Assistant:
                 continue
             if self._is_non_instruction_exit_text(chunk):
                 continue
+            if self._is_non_actionable_strategy_text(chunk) and not self._has_fresh_entry_call(chunk):
+                continue
             for phrase in self._EXIT_PHRASES:
                 # Keep colon-style P&L summaries strict so generic commentary like
                 # "profit booking" does not become a forced EXIT_ALL.
@@ -449,6 +483,8 @@ class Assistant:
         if not n:
             return False
         if cls._is_non_instruction_exit_text(tail):
+            return False
+        if cls._is_non_actionable_strategy_text(tail) and not cls._has_fresh_entry_call(tail):
             return False
         for phrase in cls._EXIT_PHRASES:
             if cls._normalize_for_match(phrase) in n:
@@ -542,19 +578,104 @@ class Assistant:
 
     @classmethod
     def _extract_trail_sl_price(cls, text: str) -> float | None:
-        # "TSL TO 55", "TSL AT COST 35", "NEW TSL 40", "SL TO 55", "STOP LOSS: 55".
-        m = cls._TRAIL_SL_PRICE_RE.search(text or "")
+        # "TSL TO 55", "TSL AT COST 35", "NEW TSL 40", "SL TO 55", "STOP LOSS: 55",
+        # "SL SHIFT 160", "SL SHIFTED TO 180".
+        raw = text or ""
+        m_shift = re.search(
+            r"\b(?:SL|TSL|STOP\s*LOSS|STOPLOSS)\s+"
+            r"(?:SHIFT(?:ED)?|MOVED|CHANGE[D]?)"
+            r"(?:\s+TO)?\s+(\d+(?:\.\d+)?)",
+            raw,
+            re.IGNORECASE,
+        )
+        if m_shift:
+            try:
+                return float(m_shift.group(1))
+            except ValueError:
+                return None
+        m = cls._TRAIL_SL_PRICE_RE.search(raw)
         if m:
             try:
                 return float(m.group(1))
             except ValueError:
                 return None
-        m2 = re.search(r"(\d+(?:\.\d+)?)\s*(?:AS\s+)?(?:TSL|SL|STOP)", text or "", re.IGNORECASE)
+        m2 = re.search(r"(\d+(?:\.\d+)?)\s*(?:AS\s+)?(?:TSL|SL|STOP)", raw, re.IGNORECASE)
         if m2:
             try:
                 return float(m2.group(1))
             except ValueError:
                 return None
+        return None
+
+    @classmethod
+    def _extract_signal_stop_loss(cls, text: str) -> float | None:
+        """Read an entry stop from SL / STOP LOSS / SOURCE labels."""
+        raw = str(text or "")
+        if not raw.strip():
+            return None
+        for line in raw.replace("\r", "\n").split("\n"):
+            if re.search(r"\b(?:TARGET|TGT)\b", line, re.IGNORECASE) and not re.search(
+                r"\b(?:SL|STOP|SOURCE)\b", line, re.IGNORECASE
+            ):
+                continue
+            match = cls._SIGNAL_SL_RE.search(line)
+            if not match:
+                continue
+            try:
+                value = float(match.group(1))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return None
+
+    @classmethod
+    def _is_reentry_instruction(cls, text: str) -> bool:
+        n = cls._normalize_for_match(text)
+        if not n:
+            return False
+        return any(phrase in n for phrase in cls._REENTRY_PHRASES)
+
+    @classmethod
+    def _is_non_actionable_strategy_text(cls, text: str) -> bool:
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        n = cls._normalize_for_match(raw)
+        if not n:
+            return False
+        if cls._has_fresh_entry_call(raw):
+            return False
+        if any(phrase in n for phrase in cls._STRATEGY_COMMENTARY_PHRASES):
+            return True
+        if "STRATEGY" in n and not re.search(r"\b(?:CE|PE)\b", n):
+            return True
+        return False
+
+    @classmethod
+    def _message_states_expiry(cls, text: str) -> bool:
+        return bool(cls._EXPIRY_TOKEN_RE.search(str(text or "")))
+
+    @classmethod
+    def _extract_reentry_price(cls, text: str) -> float | None:
+        raw = str(text or "")
+        match = re.search(
+            r"\b(?:BUY\s+)?ABOVE\s+(\d+(?:\.\d+)?)"
+            r"|\bBUY\s+(\d+(?:\.\d+)?)"
+            r"|\b(?:AGAIN\s+)?(?:TAKE\s+)?(?:NEW\s+)?ENTRY\s+(?:AT\s+|ABOVE\s+)?(\d+(?:\.\d+)?)",
+            raw,
+            re.IGNORECASE,
+        )
+        if not match:
+            return None
+        for group in match.groups():
+            if group:
+                try:
+                    value = float(group)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0:
+                    return value
         return None
 
     @staticmethod
@@ -890,7 +1011,8 @@ class Assistant:
             f"[STAGE 2] {action}: instrument unresolved ({reason or 'no symbol'}) — "
             "emitting unique-active-book bind signal."
         )
-        return self._management_book_bind_payload(action, stop_loss=stop_loss, target=target)
+        payload = self._management_book_bind_payload(action, stop_loss=stop_loss, target=target)
+        return payload
 
     def _validate_intent(
         self,
@@ -919,7 +1041,12 @@ class Assistant:
             return None, "reply_commentary"
 
         nchild = f" {self._normalize_for_match(child)} "
-        has_entry_cue = any(k in nchild for k in self._ENTRY_PHRASES) or self._has_entry_range_hint(child)
+        has_entry_cue = (
+            any(k in nchild for k in self._ENTRY_PHRASES)
+            or self._has_entry_range_hint(child)
+            or self._is_reentry_instruction(child)
+            or bool(re.search(r"\bABOVE\s+\d", child, re.IGNORECASE))
+        )
 
         if action in ("BUY", "SELL"):
             if is_reply and not has_entry_cue:
@@ -935,7 +1062,7 @@ class Assistant:
                 return None, "reply_is_ack_only_not_trail"
             sl = data.get("stop_loss")
             try:
-                if float(sl or 0) <= 0:
+                if float(sl or 0) <= 0 and not bool(data.get("trail_policy")):
                     return None, "missing_trail_sl"
             except Exception:
                 return None, "invalid_trail_sl"
@@ -1381,6 +1508,53 @@ class Assistant:
         )
         return data
 
+    def _repair_buy_stop_loss(self, data: dict, source_text: str) -> dict:
+        """If the LLM dropped SL, recover it from SL / SOURCE labels in the signal."""
+        if not isinstance(data, dict):
+            return data
+        if str(data.get("action") or "").upper() not in ("BUY", "SELL"):
+            return data
+        try:
+            current = float(data.get("stop_loss") or 0)
+        except (TypeError, ValueError):
+            current = 0.0
+        if current > 0:
+            return data
+        extracted = self._extract_signal_stop_loss(source_text)
+        if extracted and extracted > 0:
+            data["stop_loss"] = float(extracted)
+            logger.info(f"[STAGE 2] Repaired BUY stop_loss from SOURCE/SL alias: {extracted}")
+        return data
+
+    def _repair_undated_index_expiry(self, data: dict, source_text: str) -> dict:
+        """Undated index signals use this week's expiry, not an LLM day-01 monthly."""
+        if not isinstance(data, dict):
+            return data
+        if self._message_states_expiry(source_text):
+            return data
+        underlying = self._safe_underlying(
+            data.get("official_symbol", data.get("stock", "")),
+            data.get("strike", ""),
+            data.get("option_type", ""),
+        )
+        if underlying not in self._INDEX_UNDERLYINGS:
+            return data
+        day, month, year = self._current_week_expiry(underlying)
+        prev = (
+            str(data.get("expiry_day") or ""),
+            str(data.get("expiry_month") or ""),
+            str(data.get("expiry_year") or ""),
+        )
+        if prev != (day, month, year):
+            logger.info(
+                f"[STAGE 2] Undated {underlying} expiry {prev[0]}/{prev[1]}/{prev[2]} "
+                f"→ current week {day}/{month}/{year}."
+            )
+        data["expiry_day"] = day
+        data["expiry_month"] = month
+        data["expiry_year"] = year
+        return data
+
     def _repair_index_expiry_year(self, data: dict) -> dict:
         """If day+month match this week's index expiry, replace a stale LLM year."""
         if not isinstance(data, dict):
@@ -1441,6 +1615,13 @@ class Assistant:
         if re.search(r"\bBOOKED PROFIT\b", n) and re.search(r"\b(?:HOW|TRADERS?|MEMBERS?|ANY)\b", n):
             return True
         if re.search(r"\b(?:JUST WATCH|WATCHING|WATCH KR)\b", n):
+            return True
+        # Recap commentary: "we booked early profit" is not an exit instruction.
+        if re.search(r"\b(?:WE\s+)?BOOKED\s+EARLY\b", n):
+            return True
+        if re.search(r"\bWE\s+BOOKED\b", n) and not re.search(
+            r"\b(?:BOOK PROFIT|BOOKED PROFIT|BOOKED AT|BOOKED LOSS|EXIT|SQUARE)\b", n
+        ):
             return True
         return False
 
@@ -1615,6 +1796,9 @@ Rules:
         if self._is_non_instruction_exit_text(scan_text) and not self._has_fresh_entry_call(scan_text):
             logger.info("[STAGE 2] Decision: IGNORE — question/scoreboard commentary, not an exit instruction.")
             return None
+        if self._is_non_actionable_strategy_text(scan_text) and not self._has_fresh_entry_call(scan_text):
+            logger.info("[STAGE 2] Decision: IGNORE — rules/strategy commentary, not a trail/entry instruction.")
+            return None
 
         # Typo correction: "23800 PE TYPO" on a reply should amend parent instrument.
         if has_context and tail.strip():
@@ -1778,6 +1962,74 @@ Rules:
                     logger.info("[STAGE 2] UPDATE_TGT: could not resolve instrument from parent — ignoring.")
                     return None
 
+        # Re-entry replies ("Above 505 again take new entry", "we again buy in same level")
+        # reuse the parent instrument and the child's (or parent's) entry levels.
+        if has_context and tail.strip() and self._is_reentry_instruction(tail):
+            if self._detect_range_extend(tail) is None and not self._detect_forced_intent(tail, tail):
+                logger.info("[STAGE 2] Deterministic intent: BUY (re-entry reply).")
+                data = self._llm_parse_forced(
+                    text,
+                    "BUY",
+                    parent_text=context_inner or parent_text,
+                    child_text=tail or child_text,
+                    is_reply=has_context,
+                )
+                if data and (data.get("is_trade") or self._has_symbol_fields(data)):
+                    data["is_trade"] = True
+                    data["action"] = "BUY"
+                    child_price = self._extract_reentry_price(tail) or self._extract_breakout_trigger(tail)
+                    parent_src = context_inner or parent_text
+                    if child_price and child_price > 0:
+                        data["entry_range"] = [float(child_price), float(child_price)]
+                    elif not self._valid_entry_range(data):
+                        parent_price = self._extract_reentry_price(parent_src)
+                        parent_trigger = self._extract_breakout_trigger(parent_src)
+                        parent_range = self._extract_stated_entry_range(parent_src)
+                        if parent_range:
+                            data["entry_range"] = [float(parent_range[0]), float(parent_range[1])]
+                        elif parent_trigger:
+                            data["entry_range"] = [float(parent_trigger), float(parent_trigger)]
+                        elif parent_price:
+                            data["entry_range"] = [float(parent_price), float(parent_price)]
+                    try:
+                        sl_now = float(data.get("stop_loss") or 0)
+                    except (TypeError, ValueError):
+                        sl_now = 0.0
+                    if sl_now <= 0:
+                        parent_sl = self._extract_signal_stop_loss(parent_src)
+                        if parent_sl:
+                            data["stop_loss"] = float(parent_sl)
+                    repair_source = "\n".join(
+                        [str(parent_src or ""), str(tail or child_text or "")]
+                    )
+                    data = self._repair_breakout_entry_range(data, tail or child_text or repair_source)
+                    if not self._valid_entry_range(data):
+                        data = self._repair_breakout_entry_range(data, parent_src)
+                    data = self._repair_buy_stop_loss(data, repair_source)
+                    data = self._repair_undated_index_expiry(data, repair_source)
+                    data = self._repair_index_expiry_year(data)
+                    data, reason = self._validate_intent(
+                        data,
+                        child_text=tail or child_text,
+                        parent_text=parent_src,
+                        is_reply=True,
+                        forced_action="BUY",
+                    )
+                    if not data:
+                        logger.info(f"[STAGE 2] Re-entry BUY rejected by validator: {reason}")
+                        return None
+                    data = self._apply_alias_to_data(data)
+                    data = self._apply_symbol_factory(data)
+                    data = self._apply_entry_style(data, repair_source)
+                    logger.info(
+                        f"[STAGE 2] Signal ready: BUY re-entry {data.get('stock')} "
+                        f"@ {data.get('buy_range_min')}-{data.get('buy_range_max')} "
+                        f"sl={data.get('stop_loss')}"
+                    )
+                    return data
+                logger.info("[STAGE 2] Re-entry: could not resolve instrument from parent — ignoring.")
+                return None
+
         # Range-extension detection: must be a reply and tail must match a known phrase.
         # This runs BEFORE exit/trail detection to prevent misclassification as TRAIL_SL.
         if has_context and tail.strip():
@@ -1909,8 +2161,15 @@ Rules:
             if not data or not data.get("is_trade"):
                 sl_missing = forced[1]
                 if sl_missing is None:
-                    logger.info("[STAGE 2] Decision: IGNORE — forced TRAIL_SL could not resolve instrument and no SL price.")
-                    return None
+                    payload = self._or_book_bind(
+                        "TRAIL_SL",
+                        reason="forced TRAIL_SL could not resolve instrument",
+                        stop_loss=0.0,
+                        target=float(hold_tgt or 0),
+                    )
+                    payload["trail_policy"] = True
+                    logger.info("[STAGE 2] TRAIL_SL bind with trail_policy (no stop price).")
+                    return payload
                 if hold_tgt and hold_tgt > 0:
                     logger.info(f"[STAGE 2] TRAIL_SL companion target detected from HOLD phrase: {hold_tgt}")
                 return self._or_book_bind(
@@ -1924,8 +2183,9 @@ Rules:
             if sl is not None:
                 data["stop_loss"] = sl
             elif not data.get("stop_loss"):
-                logger.info("[STAGE 2] Decision: IGNORE — TRAIL_SL detected but no stop price found.")
-                return None
+                data["trail_policy"] = True
+                data["stop_loss"] = 0
+                logger.info("[STAGE 2] TRAIL_SL with no stop price — applying 1-lot trail policy.")
             if hold_tgt and hold_tgt > 0:
                 data["target"] = hold_tgt
                 logger.info(f"[STAGE 2] TRAIL_SL companion target detected from HOLD phrase: {hold_tgt}")
@@ -2157,7 +2417,8 @@ entry_range:
 stop_loss:
   - Number. For TRAIL_SL use the NEW stop value from child_message (e.g. "TSL 40" / "TSL TO 40" / "TSL AT COST 35" → 35.0).
   - For RESTORE_SL use 0 (the bot restores using persisted sl_true in active_trades.json).
-  - "SL 22" → 22.0. Use 0 if not stated.
+  - "SL 22" / "SOURCE 145" / "SL SOURCE 145" → 22.0 or 145.0. Use 0 if not stated.
+  - "SL SHIFT 160" / "SL SHIFTED TO 180" is TRAIL_SL, not a fresh BUY.
 
 target:
   - First target number if multiple given (e.g. "TGT 60/75/100+" → 60.0). Use 0 if not stated.
@@ -2168,7 +2429,9 @@ action:
   - "EXIT_ALL"     — close position. Triggered by: CLOSE THE TRADE, TSL GONE, TSL HIT, SL HIT,
                       STOPLOSS HIT, BOOK PROFIT, SQUARE OFF, EXIT TRADE, FULL EXIT, STOPPED OUT.
   - "TRAIL_SL"     — update stop loss. Triggered by: TSL, TSL TO, TSL AT, TSL AT COST, NEW TSL, TRAIL SL,
-                      MOVE SL, SHIFT SL, SL TO, TRAILING SL. Extract new SL value from child_message.
+                      MOVE SL, SHIFT SL, SL SHIFT, SL SHIFTED, SL MOVED, SL TO, TRAILING SL.
+                      Extract new SL value from child_message. If the post only says "TRAIL SL" with no price,
+                      still return TRAIL_SL with stop_loss 0 (the bot applies its 1-lot trail policy).
   - "RESTORE_SL"   — restore broker OCO SL to the channel/admin true SL (persisted as sl_true).
                       Triggered by replies like: RESTORE SL, RESET SL, REVERT SL, TRUE SL, CHANNEL SL.
                       Set entry_range = [0, 0], stop_loss = 0, target = 0.
@@ -2244,6 +2507,8 @@ Return is_trade: false for:
                         [str(text or ""), str(parent_text or ""), str(child_text or ""), str(tail or "")]
                     )
                     leg = self._repair_breakout_entry_range(leg, source_for_repair)
+                    leg = self._repair_buy_stop_loss(leg, source_for_repair)
+                    leg = self._repair_undated_index_expiry(leg, source_for_repair)
                     leg = self._repair_index_expiry_year(leg)
                     leg, reason = self._validate_intent(
                         leg,
@@ -2283,11 +2548,16 @@ Return is_trade: false for:
                 data["action"] = "TRAIL_SL"
                 if rerun[1] is not None:
                     data["stop_loss"] = rerun[1]
+                elif not data.get("stop_loss"):
+                    data["trail_policy"] = True
+                    data["stop_loss"] = 0
 
             repair_source = "\n".join(
                 [str(text or ""), str(parent_text or ""), str(child_text or ""), str(tail or "")]
             )
             data = self._repair_breakout_entry_range(data, repair_source)
+            data = self._repair_buy_stop_loss(data, repair_source)
+            data = self._repair_undated_index_expiry(data, repair_source)
             data = self._repair_index_expiry_year(data)
 
             data, reason = self._validate_intent(

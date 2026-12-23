@@ -717,7 +717,10 @@ class Trader:
                 if v:
                     node_sym = str(v).upper().strip()
                     break
-            if not node_sym or node_sym != symbol_u:
+            if not node_sym:
+                continue
+            node_clean = broker_symbol(node_sym).upper().strip()
+            if node_clean != symbol_u and not node_clean.endswith(symbol_u) and symbol_u not in node_clean:
                 continue
 
             node_side = ""
@@ -803,6 +806,40 @@ class Trader:
                     return inferred
         return None
 
+    def _infer_exit_fill_from_oco_child_orders(self, *, symbol: str, active_rec: dict | None) -> dict | None:
+        """Direct status lookup on saved OCO stop/target child order ids."""
+        if self.client is None:
+            return None
+        rec = self._normalize_active_trade_record(active_rec or {})
+        segment = str(rec.get("segment") or "FNO")
+        ids: list[str] = []
+        for leg in rec.get("oco_legs") or []:
+            if not isinstance(leg, dict):
+                continue
+            for key in ("stop_order_id", "target_order_id", "smart_order_id"):
+                oid = str(leg.get(key) or "").strip()
+                if oid and oid not in ids:
+                    ids.append(oid)
+        for oid in ids:
+            fill = self._fetch_order_fill(
+                segment=segment,
+                groww_order_id=oid,
+                fallback_price=0.0,
+                fallback_qty=0,
+            )
+            if float(fill.get("avg_price") or 0) > 0 and int(fill.get("filled_qty") or 0) > 0:
+                logger.info(
+                    f"[RECONCILE] Resolved exit fill via child order_status "
+                    f"for {symbol} order={oid} avg={fill['avg_price']} qty={fill['filled_qty']}"
+                )
+                return {
+                    "exit_price": float(fill["avg_price"]),
+                    "exit_qty": int(fill["filled_qty"]),
+                    "order_id": oid,
+                    "source": "oco_child_order_status",
+                }
+        return None
+
     def _reconcile_exit_fill_from_positions(self, *, symbol: str, active_rec: dict | None) -> dict | None:
         """
         Best-effort exit fill inference for reconcile-close scenarios where no explicit
@@ -844,7 +881,10 @@ class Trader:
         oco_fill = self._infer_exit_fill_from_oco_legs(symbol=symbol, active_rec=rec)
         if oco_fill:
             return oco_fill
-        history_fill = self._infer_exit_fill_from_order_history(symbol=symbol, active_rec=rec)
+        child_fill = self._infer_exit_fill_from_oco_child_orders(symbol=symbol, active_rec=rec)
+        if child_fill:
+            return child_fill
+        history_fill = self._infer_exit_fill_from_order_history(symbol=broker_symbol(symbol), active_rec=rec)
         if history_fill:
             return history_fill
         side = str(rec.get("entry_side") or "BUY").upper()
@@ -4050,15 +4090,127 @@ class Trader:
     def _pending_skip_reason(self, trade_data: dict, symbol: str, ltp: float) -> str | None:
         if (trade_data.get("action") or "BUY").upper() != "BUY":
             return None
-        if not self._is_breakout_entry(trade_data):
-            return None
         if not self._buy_past_first_target(trade_data, float(ltp or 0.0)):
             return None
         t1 = self._first_target_price(trade_data)
+        kind = "breakout printed, " if self._is_breakout_entry(trade_data) else ""
         return (
-            f"⏭️ SKIP BUY {symbol}: breakout printed, LTP={float(ltp):.2f} "
+            f"⏭️ SKIP BUY {symbol}: {kind}LTP={float(ltp):.2f} "
             f"already at/above T1={t1:.2f}."
         )
+
+    def _index_weekly_symbol_for_current_week(self, symbol: str) -> str | None:
+        parsed = self._parse_option_symbol_parts(symbol)
+        if not parsed:
+            return None
+        underlying = str(parsed.get("underlying") or "").upper()
+        if underlying not in self.INDEX_UNDERLYINGS:
+            return None
+        weekday = {
+            "NIFTY": 1,
+            "FINNIFTY": 1,
+            "MIDCPNIFTY": 0,
+            "BANKNIFTY": 3,
+            "SENSEX": 3,
+            "BANKEX": 0,
+        }.get(underlying, 3)
+        now = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
+        days_ahead = (weekday - now.date().weekday()) % 7
+        if days_ahead == 0 and now.hour >= 15:
+            days_ahead = 7
+        expiry = now.date() + datetime.timedelta(days=days_ahead)
+        return build_index_weekly_symbol(
+            underlying,
+            str(expiry.year)[-2:],
+            int(expiry.month),
+            int(expiry.day),
+            str(parsed.get("strike") or ""),
+            str(parsed.get("option_type") or ""),
+        )
+
+    def _maybe_correct_index_series_from_ltp(
+        self,
+        trade_data: dict,
+        exchange: str,
+        found_symbol: str,
+        segment: str,
+        ltp: float,
+    ) -> tuple[str, str, str, float]:
+        """If a monthly index quote is far from the signal, retry this week's weekly."""
+        if (trade_data.get("action") or "BUY").upper() != "BUY":
+            return exchange, found_symbol, segment, ltp
+        parsed = self._parse_option_symbol_parts(found_symbol)
+        if not parsed or parsed.get("day") is not None:
+            return exchange, found_symbol, segment, ltp
+        try:
+            high = float(trade_data.get("buy_range_max") or (trade_data.get("entry_range") or [0, 0])[1] or 0)
+        except (TypeError, ValueError, IndexError):
+            high = 0.0
+        if high <= 0 or float(ltp or 0) < high * 1.8:
+            return exchange, found_symbol, segment, ltp
+        weekly = self._index_weekly_symbol_for_current_week(found_symbol)
+        if not weekly or weekly.upper() == str(found_symbol).upper():
+            return exchange, found_symbol, segment, ltp
+        probe = dict(trade_data)
+        probe["stock"] = weekly
+        probe["trading_symbol"] = weekly
+        probe["expiry_format"] = "weekly"
+        resolved = self._resolve_option_instrument(probe)
+        if not resolved or not resolved[0]:
+            return exchange, found_symbol, segment, ltp
+        w_ex, w_sym, w_seg, _inst = resolved
+        w_ltp = self._fetch_ltp(w_ex, w_sym, w_seg)
+        if w_ltp <= 0:
+            return exchange, found_symbol, segment, ltp
+        if abs(float(w_ltp) - high) + 1e-9 < abs(float(ltp) - high):
+            logger.warning(
+                f"[STAGE 4] LTP series mismatch: {found_symbol} LTP={ltp} vs entry {high}; "
+                f"switching to weekly {w_sym} LTP={w_ltp}."
+            )
+            trade_data["stock"] = w_sym
+            trade_data["trading_symbol"] = w_sym
+            trade_data["expiry_format"] = "weekly"
+            return w_ex, w_sym, w_seg, float(w_ltp)
+        return exchange, found_symbol, segment, ltp
+
+    def cancel_pending_entries_for_symbol(self, symbol: str, reason: str = "") -> list[str]:
+        """Cancel queued/limit BUY entries for a contract (T1 done / target hit)."""
+        want = broker_symbol(symbol).upper().strip()
+        want_parts = self._parse_option_symbol_parts(want) if want else None
+        notes: list[str] = []
+        kept: list[dict] = []
+        for item in self._load_pending():
+            if not isinstance(item, dict):
+                continue
+            psym = broker_symbol(self._pending_item_display_symbol(item) or "").upper()
+            matched = bool(want) and (psym == want or (want_parts and self._parse_option_symbol_parts(psym) and (
+                str((self._parse_option_symbol_parts(psym) or {}).get("underlying") or "")
+                == str(want_parts.get("underlying") or "")
+                and str((self._parse_option_symbol_parts(psym) or {}).get("strike") or "")
+                == str(want_parts.get("strike") or "")
+                and str((self._parse_option_symbol_parts(psym) or {}).get("option_type") or "")
+                == str(want_parts.get("option_type") or "")
+            )))
+            if not matched:
+                kept.append(item)
+                continue
+            if item.get("kind") == "limit_single" and self.place_entry_orders and self.client:
+                oid = item.get("groww_order_id")
+                seg = item.get("segment")
+                if oid and seg:
+                    try:
+                        self.client.cancel_order(groww_order_id=oid, segment=seg)
+                    except Exception as ce:
+                        logger.debug(f"Cancel pending limit on {reason or 'T1'}: {ce}")
+            label = psym or want or "pending entry"
+            notes.append(
+                f"⌛ Cancelled pending entry for {label}"
+                + (f" ({reason})." if reason else ".")
+            )
+            logger.info(f"[PENDING] Cancelled {label} reason={reason or 'T1/RECONCILE'}")
+        if notes:
+            self._save_pending(kept)
+        return notes
 
     def _lookup_key(self, symbol: str, trades: dict | None = None) -> str | None:
         text = str(symbol or "")
@@ -8143,6 +8295,17 @@ class Trader:
                     if not oid or not seg or not ex or not sym:
                         out.append("❌ Limit pending dropped (missing fields).")
                         continue
+                    ltp = self._fetch_ltp(ex, sym, seg) if ex and sym and seg else 0.0
+                    skip_reason = self._pending_skip_reason(td, str(sym), float(ltp or 0.0)) if ltp else None
+                    if skip_reason:
+                        if self.place_entry_orders and self.client and oid and seg:
+                            try:
+                                self.client.cancel_order(groww_order_id=oid, segment=seg)
+                            except Exception as ce:
+                                logger.debug(f"Cancel limit after T1: {ce}")
+                        logger.info(f"[PENDING] {skip_reason}")
+                        out.append(skip_reason)
+                        continue
                     if not self.client:
                         kept.append(p)
                         continue
@@ -8620,12 +8783,24 @@ class Trader:
 
         logger.info(f"[STAGE 4] Instrument resolved: {found_symbol} | exchange={exchange} segment={segment}")
         ltp = self._fetch_ltp(exchange, found_symbol, segment)
+        exchange, found_symbol, segment, ltp = self._maybe_correct_index_series_from_ltp(
+            trade_data, exchange, found_symbol, segment, float(ltp or 0.0)
+        )
         low, high = trade_data.get("entry_range", [0, 0])
         logger.info(f"[STAGE 4] LTP={ltp} | entry_range={low}-{high}")
 
         if not ltp:
             logger.warning(f"[STAGE 4] LTP fetch failed for {found_symbol}.")
             return "⚠️ Could not read LTP — cannot verify entry range. Not queued."
+
+        if action == "BUY" and self._buy_past_first_target(trade_data, float(ltp)):
+            t1 = self._first_target_price(trade_data)
+            logger.info(
+                f"[STAGE 4] SKIP BUY {found_symbol}: LTP {ltp} already at/above T1 {t1}."
+            )
+            return (
+                f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} already at/above T1={t1:.2f}."
+            )
 
         if action == "BUY" and self._is_breakout_entry(trade_data):
             bounds = self._breakout_entry_bounds(trade_data)
@@ -8793,6 +8968,17 @@ class Trader:
 
             # EXIT, TRAIL or TARGET UPDATE (symbol already resolved by StateEngine before reaching here)
             if action in ["EXIT_ALL", "TRAIL_SL", "RESTORE_SL", "UPDATE_TGT"]:
+                if action == "TRAIL_SL" and (
+                    bool(trade_data.get("trail_policy"))
+                    or float(self._num_or(trade_data.get("stop_loss"), 0.0)) <= 0
+                ):
+                    prog = self.sync_target_progression_for_symbol(symbol)
+                    if prog:
+                        return prog
+                    return (
+                        f"ℹ️ TRAIL policy for {symbol}: no explicit stop price; "
+                        f"1-lot runner left unchanged.{self._ltp_suffix_for_symbol(symbol)}"
+                    )
                 from_queue = bool(trade_data.get("_from_mgmt_queue"))
                 market_state = self._market_window_state_ist()
                 if not from_queue and market_state != "open":

@@ -88,12 +88,14 @@ class StateEngine:
             return self._handle_spread(signal)
 
         if action in ("EXIT_ALL", "TRAIL_SL", "RESTORE_SL"):
+            self._refresh_broker_book()
             return self._handle_management(signal)
 
         if action == "RESTORE_ALL":
             return self._handle_restore_all(int(getattr(signal, "signal_channel_id", 0) or 0))
 
         if action == "RECONCILE":
+            self._refresh_broker_book()
             return self._handle_reconcile_only(signal)
 
         if action in ("BUY", "SELL"):
@@ -318,8 +320,16 @@ class StateEngine:
 
     def _handle_reconcile_only(self, signal: TradeSignal) -> str | None:
         symbol = signal.trading_symbol
-        resolved = self._resolve_management_symbol(symbol)
+        resolved = self._resolve_management_symbol(symbol, action="RECONCILE")
+        cancel_pending = getattr(self._trader, "cancel_pending_entries_for_symbol", None)
+        pending_notes: list[str] = []
+        if callable(cancel_pending):
+            target = resolved or symbol
+            if str(target or "").strip():
+                pending_notes = list(cancel_pending(str(target), reason="T1/RECONCILE") or [])
         if not resolved:
+            if pending_notes:
+                return "\n".join(pending_notes)
             if not str(symbol or "").strip():
                 return self._unresolved_management_message("RECONCILE")
             return f"⚠️ NO ACTIVE TRADE: Could not find an open position for {symbol}."
@@ -342,11 +352,12 @@ class StateEngine:
             logger.info(f"[STAGE 3] RECONCILE progression sync: {prog_msg}")
 
         still_active = self._trader.reconcile_trade_symbol(resolved)
+        extra = ("\n" + "\n".join(pending_notes)) if pending_notes else ""
         if still_active:
             if prog_msg:
-                return f"{prog_msg}\nℹ️ RECONCILE: {resolved} still active on broker."
-            return f"ℹ️ RECONCILE: {resolved} still active on broker."
-        return f"✅ RECONCILE: {resolved} no longer active on broker; removed from local active book."
+                return f"{prog_msg}\nℹ️ RECONCILE: {resolved} still active on broker.{extra}"
+            return f"ℹ️ RECONCILE: {resolved} still active on broker.{extra}"
+        return f"✅ RECONCILE: {resolved} no longer active on broker; removed from local active book.{extra}"
 
     def _handle_management(self, signal: TradeSignal) -> str | None:
         symbol = signal.trading_symbol
@@ -354,7 +365,7 @@ class StateEngine:
         logger.info(f"[STAGE 3] {signal.action} requested for: {symbol}")
         logger.info(f"[STAGE 3] Active book: {list(active.keys())}")
 
-        resolved = self._resolve_management_symbol(symbol)
+        resolved = self._resolve_management_symbol(symbol, action=signal.action)
 
         if not resolved:
             logger.info(f"[STAGE 3] No active trade matched for '{symbol}' — cannot exit/trail.")
@@ -401,6 +412,15 @@ class StateEngine:
         legacy["stock"] = resolved
         legacy["action"] = signal.action
         if signal.action == "TRAIL_SL":
+            if bool(getattr(signal, "trail_policy", False)) and float(signal.stop_loss or 0) <= 0:
+                logger.info(f"[STAGE 3] TRAIL_SL policy (no price) for {resolved}.")
+                prog = None
+                sync = getattr(self._trader, "sync_target_progression_for_symbol", None)
+                if callable(sync):
+                    prog = sync(resolved)
+                if prog:
+                    return prog
+                return self._trader.execute_trade(legacy)
             legacy["stop_loss"] = signal.stop_loss
             logger.info(f"[STAGE 3] Trail SL price: {signal.stop_loss}")
             logger.info(f"[STAGE 3] Forwarding TRAIL_SL {resolved} to executor.")
@@ -586,7 +606,40 @@ class StateEngine:
             return True
         return item_channel == int(channel_id)
 
-    def _resolve_management_symbol(self, symbol: str) -> str | None:
+    def _refresh_broker_book(self) -> None:
+        """Drop locally stale rows using broker truth before unique-bind decisions."""
+        maintain = getattr(self._trader, "maintain_active_trades", None)
+        if not callable(maintain):
+            return
+        try:
+            maintain(include_rearm=False)
+        except Exception as e:
+            logger.warning(f"[STAGE 3] Broker-truth refresh failed: {e}")
+
+    @staticmethod
+    def _filled_active_rows(active: dict | None, channel_id: int = 0) -> list[tuple[str, dict]]:
+        rows: list[tuple[str, dict]] = []
+        for sym, rec in (active or {}).items():
+            name = str(sym or "").strip()
+            if not name:
+                continue
+            if channel_id and is_book_key(name) and channel_id_of(name) not in (0, int(channel_id)):
+                continue
+            rec_dict = rec if isinstance(rec, dict) else {}
+            st = state_from_record(rec_dict)
+            if st in (TradeState.ACTIVE, TradeState.EXITING):
+                rows.append((broker_symbol(name) if is_book_key(name) else name, rec_dict))
+        return rows
+
+    @classmethod
+    def most_recent_filled_active_symbol(cls, active: dict | None, channel_id: int = 0) -> str | None:
+        rows = cls._filled_active_rows(active, channel_id)
+        if not rows:
+            return None
+        rows.sort(key=lambda item: str(item[1].get("opened_at_ist") or item[1].get("opened_at") or ""))
+        return rows[-1][0]
+
+    def _resolve_management_symbol(self, symbol: str, action: str = "") -> str | None:
         resolved = self._resolve_active_symbol(symbol)
         if resolved:
             return resolved
@@ -601,6 +654,13 @@ class StateEngine:
                 f"[STAGE 3] Unique active-book bind: '{symbol or '(empty)'}' → '{unique}'"
             )
             return unique
+        if str(action or "").upper() == "EXIT_ALL":
+            recent = self.most_recent_filled_active_symbol(active, self._current_channel())
+            if recent:
+                logger.info(
+                    f"[STAGE 3] EXIT_ALL recency bind: unresolved instrument → '{recent}'"
+                )
+                return recent
         return None
 
     def _blocked_entry_message(self, signal: TradeSignal) -> str | None:

@@ -132,6 +132,23 @@ class Assistant:
         "STRATEGY USE",
         "MUST BE USED",
     )
+    _CANCEL_PENDING_PHRASES = (
+        "AVOID THIS TRADE",
+        "AVOIDE THIS TRADE",
+        "AVOID THE TRADE",
+        "AVOID TRADE",
+        "CANCEL THIS TRADE",
+        "CANCEL THE TRADE",
+        "SKIP THIS TRADE",
+        "SKIP THE TRADE",
+        "WAIT FOR FRESH TRADE",
+        "DONT BUY THIS",
+        "DO NOT BUY THIS",
+        "DONT TAKE THIS TRADE",
+        "DO NOT TAKE THIS TRADE",
+        "IGNORE THIS TRADE",
+        "IGNORE THE TRADE",
+    )
     # "TSL 40", "TSL TO 40", "TSL AT COST 35" — not bare "TSL" / "TSL HIT".
     _TSL_SHORTHAND_RE = re.compile(
         r"(?<![\w/])TSL(?:\s+(?:TO|AT))?(?:\s+COST)?\s+\d",
@@ -292,6 +309,7 @@ class Assistant:
             "EXTEND_RANGE",
             "UPDATE_TGT",
             "RECONCILE",
+            "CANCEL_PENDING",
             "COMMENT",
         }
     )
@@ -635,6 +653,16 @@ class Assistant:
         if not n:
             return False
         return any(phrase in n for phrase in cls._REENTRY_PHRASES)
+
+    @classmethod
+    def _is_cancel_pending_instruction(cls, text: str) -> bool:
+        """Channel asked to skip a setup that may still be waiting for the trigger."""
+        n = cls._normalize_for_match(text)
+        if not n:
+            return False
+        if cls._has_fresh_entry_call(text):
+            return False
+        return any(phrase in n for phrase in cls._CANCEL_PENDING_PHRASES)
 
     @classmethod
     def _is_non_actionable_strategy_text(cls, text: str) -> bool:
@@ -1116,6 +1144,10 @@ class Assistant:
         if action == "RECONCILE":
             if not self._has_symbol_fields(data) and not self._has_option_hint(parent_text):
                 return None, "reconcile_missing_symbol"
+
+        if action == "CANCEL_PENDING":
+            if is_reply and self._is_ack_only_tail(child):
+                return None, "reply_is_ack_only_not_cancel"
 
         data["action"] = action
         data["is_trade"] = True
@@ -1799,6 +1831,50 @@ Rules:
         if self._is_non_actionable_strategy_text(scan_text) and not self._has_fresh_entry_call(scan_text):
             logger.info("[STAGE 2] Decision: IGNORE — rules/strategy commentary, not a trail/entry instruction.")
             return None
+
+        # Avoid/cancel a queued setup: "AVOIDE THIS TRADE, WAIT FOR FRESH TRADE".
+        cancel_scan = tail if (has_context and tail.strip()) else (child_text or text)
+        if cancel_scan.strip() and self._is_cancel_pending_instruction(cancel_scan):
+            logger.info("[STAGE 2] Deterministic intent: CANCEL_PENDING (avoid/cancel queued trade).")
+            data = None
+            if has_context or self._has_option_hint(cancel_scan) or self._has_option_hint(context_inner or parent_text):
+                data = self._llm_parse_forced(
+                    text,
+                    "CANCEL_PENDING",
+                    parent_text=context_inner or parent_text,
+                    child_text=tail or child_text,
+                    is_reply=has_context,
+                )
+            if data and (data.get("is_trade") or self._has_symbol_fields(data)):
+                data["is_trade"] = True
+                data["action"] = "CANCEL_PENDING"
+                data["stop_loss"] = 0
+                data["target"] = 0
+                repair_source = "\n".join(
+                    [str(context_inner or parent_text or ""), str(tail or child_text or "")]
+                )
+                data = self._repair_undated_index_expiry(data, repair_source)
+                data = self._repair_index_expiry_year(data)
+                data, reason = self._validate_intent(
+                    data,
+                    child_text=tail or child_text,
+                    parent_text=context_inner or parent_text,
+                    is_reply=has_context,
+                    forced_action="CANCEL_PENDING",
+                )
+                if data:
+                    data = self._apply_alias_to_data(data)
+                    data = self._apply_symbol_factory(data)
+                    logger.info(
+                        f"[STAGE 2] Signal ready: CANCEL_PENDING {data.get('stock')}"
+                    )
+                    return data
+                logger.info(f"[STAGE 2] CANCEL_PENDING validator rejected ({reason}).")
+            logger.info(
+                "[STAGE 2] CANCEL_PENDING: instrument unresolved (avoid/cancel had no instrument) — "
+                "emitting unique-pending bind signal."
+            )
+            return self._management_book_bind_payload("CANCEL_PENDING")
 
         # Typo correction: "23800 PE TYPO" on a reply should amend parent instrument.
         if has_context and tail.strip():

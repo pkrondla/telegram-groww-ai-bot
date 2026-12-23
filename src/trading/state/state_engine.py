@@ -110,6 +110,9 @@ class StateEngine:
         if action == "UPDATE_TGT":
             return self._handle_update_tgt(signal)
 
+        if action == "CANCEL_PENDING":
+            return self._handle_cancel_pending(signal)
+
         logger.info(f"[STAGE 3] Unhandled action '{action}' — suppressing.")
         return None
 
@@ -313,6 +316,82 @@ class StateEngine:
         # 3. No active or pending trade found.
         logger.info(f"[STAGE 3] UPDATE_TGT: no active/pending trade found for {symbol} — ignoring.")
         return f"⚠️ UPDATE_TGT: no active or pending trade found for {symbol}. Signal ignored."
+
+    def _pending_symbols_for_channel(self, channel_id: int) -> list[str]:
+        symbols: list[str] = []
+        seen: set[str] = set()
+        loader = getattr(self._trader, "_load_pending", None)
+        pending = loader() if callable(loader) else []
+        for item in pending or []:
+            if not isinstance(item, dict):
+                continue
+            if not self._pending_item_in_channel(item, channel_id):
+                continue
+            display = ""
+            getter = getattr(self._trader, "_pending_item_display_symbol", None)
+            if callable(getter):
+                display = str(getter(item) or "")
+            if not display:
+                display = str(
+                    item.get("trading_symbol")
+                    or (item.get("trade_data") or {}).get("trading_symbol")
+                    or (item.get("trade_data") or {}).get("stock")
+                    or ""
+                )
+            broker = broker_symbol(display).upper().strip()
+            if broker and broker not in seen:
+                seen.add(broker)
+                symbols.append(broker)
+        return symbols
+
+    def _handle_cancel_pending(self, signal: TradeSignal) -> str | None:
+        """Drop a queued entry. Never flatten a filled position from an avoid/cancel post."""
+        channel_id = int(getattr(signal, "signal_channel_id", 0) or 0)
+        symbol = str(signal.trading_symbol or "").strip()
+        pending_symbols = self._pending_symbols_for_channel(channel_id)
+
+        resolved = ""
+        if symbol:
+            want = broker_symbol(symbol).upper().strip()
+            if want in pending_symbols:
+                resolved = want
+            else:
+                for pending_sym in pending_symbols:
+                    if pending_sym == want or want in pending_sym or pending_sym in want:
+                        resolved = pending_sym
+                        break
+                if not resolved:
+                    resolved = want
+        elif len(pending_symbols) == 1:
+            resolved = pending_symbols[0]
+            logger.info(
+                f"[STAGE 3] Unique pending bind: '(empty)' → '{resolved}'"
+            )
+        elif len(pending_symbols) > 1:
+            return (
+                "⚠️ CANCEL_PENDING: more than one queued entry is waiting. "
+                "Reply to the original signal so the bot can cancel the right contract."
+            )
+
+        cancel_pending = getattr(self._trader, "cancel_pending_entries_for_symbol", None)
+        notes: list[str] = []
+        if resolved and callable(cancel_pending):
+            notes = list(
+                cancel_pending(resolved, reason="AVOID/CANCEL", channel_id=channel_id) or []
+            )
+        if notes:
+            logger.info(f"[STAGE 3] CANCEL_PENDING removed queued entry for {resolved}.")
+            return "\n".join(notes)
+
+        active = self._resolve_active_symbol(resolved or symbol) if (resolved or symbol) else None
+        if active:
+            return (
+                f"ℹ️ {active} is already filled. Avoid/cancel does not exit an open trade — "
+                "send EXIT to close."
+            )
+        if resolved or symbol:
+            return f"ℹ️ No queued entry found for {resolved or symbol}."
+        return "ℹ️ CANCEL_PENDING: no queued entry to cancel."
 
     # ------------------------------------------------------------------
     # Exit / Trail

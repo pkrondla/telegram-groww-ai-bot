@@ -4173,15 +4173,33 @@ class Trader:
             return w_ex, w_sym, w_seg, float(w_ltp)
         return exchange, found_symbol, segment, ltp
 
-    def cancel_pending_entries_for_symbol(self, symbol: str, reason: str = "") -> list[str]:
-        """Cancel queued/limit BUY entries for a contract (T1 done / target hit)."""
+    def cancel_pending_entries_for_symbol(
+        self,
+        symbol: str,
+        reason: str = "",
+        channel_id: int = 0,
+    ) -> list[str]:
+        """Cancel queued/limit BUY entries for a contract (T1 done / target hit / avoid)."""
         want = broker_symbol(symbol).upper().strip()
         want_parts = self._parse_option_symbol_parts(want) if want else None
         notes: list[str] = []
         kept: list[dict] = []
+        want_channel = int(channel_id or 0)
         for item in self._load_pending():
             if not isinstance(item, dict):
                 continue
+            if want_channel:
+                try:
+                    item_channel = int(
+                        item.get("signal_channel_id")
+                        or (item.get("trade_data") or {}).get("signal_channel_id")
+                        or 0
+                    )
+                except (TypeError, ValueError):
+                    item_channel = 0
+                if item_channel not in (0, want_channel):
+                    kept.append(item)
+                    continue
             psym = broker_symbol(self._pending_item_display_symbol(item) or "").upper()
             matched = bool(want) and (psym == want or (want_parts and self._parse_option_symbol_parts(psym) and (
                 str((self._parse_option_symbol_parts(psym) or {}).get("underlying") or "")

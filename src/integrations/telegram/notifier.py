@@ -107,6 +107,7 @@ class Notifier:
             "UPDATE_TGT": "🎯",
             "EXTEND_RANGE": "📶",
             "RECONCILE": "🧾",
+            "CANCEL_PENDING": "🚫",
             "SPREAD": "🔀",
         }.get(action.upper(), "🤖")
         symbol_text = str(symbol or "").strip()

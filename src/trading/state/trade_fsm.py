@@ -32,6 +32,7 @@ _ALLOWED: dict[TradeState, frozenset[str]] = {
         "EXTEND_RANGE",          # widen entry window
         "UPDATE_TGT",            # adjust target before fill
         "EXIT_ALL",              # cancel pending entry
+        "CANCEL_PENDING",        # channel asked to avoid/cancel the queued setup
     }),
     TradeState.ACTIVE: frozenset({
         "EXIT_ALL",

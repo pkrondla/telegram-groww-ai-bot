@@ -36,6 +36,9 @@ class TestCanTransition:
     def test_pending_allows_buy(self):
         assert can_transition(TradeState.PENDING, "BUY")
 
+    def test_pending_allows_cancel_pending(self):
+        assert can_transition(TradeState.PENDING, "CANCEL_PENDING")
+
     def test_pending_rejects_trail_sl(self):
         assert not can_transition(TradeState.PENDING, "TRAIL_SL")
 

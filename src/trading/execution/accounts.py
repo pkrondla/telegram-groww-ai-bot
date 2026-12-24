@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.core.env_file import parse_fixed_lots
 from src.trading.execution.groww_egress import normalize_ipv4
 
 
@@ -21,6 +22,9 @@ class AccountConfig:
     totp_secret: str = ""
     dry_run: bool | None = None
     account_capital_inr: float = 0.0
+    # Optional fixed-mode lot overrides. None means use the global INDEX/STOCK counts.
+    index_order_lots: int | None = None
+    stock_order_lots: int | None = None
     # Private IPv4 on the bot host NIC. Groww calls for this account bind to it.
     source_ip: str = ""
     # Public Elastic IP registered on this Groww account. Must match egress from source_ip.
@@ -61,6 +65,21 @@ def is_valid_totp_secret(secret: str) -> bool:
     return True
 
 
+def _optional_account_lots(item: dict, key: str, account_id: str) -> int | None:
+    """Parse an optional per-account fixed lot count. Missing/blank means unset."""
+    if key not in item or item.get(key) is None:
+        return None
+    raw = item.get(key)
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    parsed = parse_fixed_lots(raw, cap=10**6)
+    if parsed is None:
+        raise ValueError(
+            f"Account '{account_id}': {key} must be a whole number of lots >= 1."
+        )
+    return parsed
+
+
 def parse_accounts_json(raw: str) -> list[AccountConfig]:
     payload = str(raw or "").strip()
     if not payload:
@@ -84,6 +103,8 @@ def parse_accounts_json(raw: str) -> list[AccountConfig]:
             cap = float(item.get("account_capital_inr") or 0)
         except Exception:
             cap = 0.0
+        index_order_lots = _optional_account_lots(item, "index_order_lots", account_id)
+        stock_order_lots = _optional_account_lots(item, "stock_order_lots", account_id)
         enabled = _to_bool(item.get("enabled"), True)
         totp_secret = normalize_totp_secret(item.get("totp_secret"))
         try:
@@ -120,6 +141,8 @@ def parse_accounts_json(raw: str) -> list[AccountConfig]:
                     else None
                 ),
                 account_capital_inr=max(0.0, cap),
+                index_order_lots=index_order_lots,
+                stock_order_lots=stock_order_lots,
                 source_ip=source_ip,
                 static_ip=static_ip,
             )

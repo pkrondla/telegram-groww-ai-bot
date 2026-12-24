@@ -70,6 +70,8 @@ class Trader:
         api_key: str | None = None,
         totp_secret: str | None = None,
         account_capital_inr: float = 0.0,
+        index_order_lots: int | None = None,
+        stock_order_lots: int | None = None,
         source_ip: str | None = None,
         static_ip: str | None = None,
     ):
@@ -95,6 +97,8 @@ class Trader:
             self.account_capital_inr = max(0.0, float(account_capital_inr or 0.0))
         except Exception:
             self.account_capital_inr = 0.0
+        self.index_order_lots = self._optional_lot_override(index_order_lots)
+        self.stock_order_lots = self._optional_lot_override(stock_order_lots)
         self.dry_run = dry_run
         self.active_trades_file = "active_trades.json"
         self.pending_trades_file = "pending_trades.json"
@@ -7561,6 +7565,36 @@ class Trader:
         return int(Config.STOCK_MIN_LOTS), int(Config.STOCK_MAX_LOTS)
 
     @staticmethod
+    def _optional_lot_override(raw) -> int | None:
+        if raw is None or raw == "":
+            return None
+        try:
+            lots = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return lots if lots >= 1 else None
+
+    def _fixed_lots_count(self, is_index: bool) -> int:
+        """Fixed-mode lots for this account, falling back to the global default."""
+        override = getattr(
+            self,
+            "index_order_lots" if is_index else "stock_order_lots",
+            None,
+        )
+        if override is not None:
+            try:
+                lots = int(override)
+            except (TypeError, ValueError):
+                lots = 0
+            if lots >= 1:
+                cap = int(Config.INDEX_MAX_LOTS if is_index else Config.STOCK_MAX_LOTS)
+                return min(cap, lots)
+        default = (
+            Config.INDEX_ORDER_LOTS_COUNT if is_index else Config.STOCK_ORDER_LOTS_COUNT
+        )
+        return max(1, int(default))
+
+    @staticmethod
     def _signal_lots_from_trade(trade_data: dict) -> int:
         try:
             n = int(float(trade_data.get("signal_lots") or 0))
@@ -7673,7 +7707,7 @@ class Trader:
 
     def _compute_order_quantity(self, trade_data: dict, instrument: dict | None = None) -> int:
         """
-        quantity = lot_size * (INDEX_ORDER_LOTS_COUNT or STOCK_ORDER_LOTS_COUNT).
+        quantity = lot_size * fixed lots (account override, else global default).
         A stated signal_lots count wins for that trade only.
         Falls back to trade_data.quantity, then Config.ORDER_QUANTITY.
         """
@@ -7729,10 +7763,7 @@ class Trader:
                     return 0
                 trade_data["sizing_mode_used"] = "fixed_fallback"
                 trade_data["sizing_diag"] = diag
-            if is_index:
-                lots = max(1, int(Config.INDEX_ORDER_LOTS_COUNT))
-            else:
-                lots = max(1, int(Config.STOCK_ORDER_LOTS_COUNT))
+            lots = self._fixed_lots_count(is_index)
             trade_data.setdefault("sizing_mode_used", "fixed")
             return lot_size * lots
 

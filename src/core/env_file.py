@@ -508,6 +508,92 @@ def persist_account_capital(
     return new_json, changed, env_file_written
 
 
+def update_account_fixed_lots_in_json(
+    raw_json: str,
+    account_id: str,
+    *,
+    index_lots: int | None = None,
+    stock_lots: int | None = None,
+    clear_index: bool = False,
+    clear_stock: bool = False,
+) -> tuple[str, str]:
+    """
+    Set or clear per-account fixed lot overrides in GROWW_ACCOUNTS_JSON.
+
+    Returns compact JSON and the canonical account_id that was updated.
+    """
+    data = json.loads(str(raw_json or "").strip())
+    if not isinstance(data, list):
+        raise ValueError("GROWW_ACCOUNTS_JSON must be a JSON array.")
+
+    target = str(account_id or "").strip().lower()
+    if not target:
+        raise ValueError("account_id is required.")
+    if (
+        index_lots is None
+        and stock_lots is None
+        and not clear_index
+        and not clear_stock
+    ):
+        raise ValueError("No fixed lot count to update.")
+
+    matched_id = ""
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("account_id") or "").strip()
+        if aid.lower() != target:
+            continue
+        matched_id = aid
+        if clear_index:
+            item.pop("index_order_lots", None)
+        elif index_lots is not None:
+            item["index_order_lots"] = int(index_lots)
+        if clear_stock:
+            item.pop("stock_order_lots", None)
+        elif stock_lots is not None:
+            item["stock_order_lots"] = int(stock_lots)
+        break
+
+    if not matched_id:
+        raise ValueError(f"Unknown account_id '{account_id}'.")
+
+    return json.dumps(data, separators=(",", ":")), matched_id
+
+
+def persist_account_fixed_lots(
+    raw_json: str,
+    account_id: str,
+    *,
+    index_lots: int | None = None,
+    stock_lots: int | None = None,
+    clear_index: bool = False,
+    clear_stock: bool = False,
+) -> tuple[str, str, bool]:
+    """
+    Update per-account fixed lots in JSON, os.environ, and .env when available.
+
+    Returns (new_json, canonical_account_id, env_file_written).
+    """
+    new_json, matched_id = update_account_fixed_lots_in_json(
+        raw_json,
+        account_id,
+        index_lots=index_lots,
+        stock_lots=stock_lots,
+        clear_index=clear_index,
+        clear_stock=clear_stock,
+    )
+    os.environ["GROWW_ACCOUNTS_JSON"] = new_json
+
+    env_file_written = False
+    env_path = dotenv_path()
+    if env_path.exists():
+        update_env_var("GROWW_ACCOUNTS_JSON", new_json, env_path)
+        env_file_written = True
+
+    return new_json, matched_id, env_file_written
+
+
 def persist_account_enabled(
     raw_json: str,
     account_id: str,

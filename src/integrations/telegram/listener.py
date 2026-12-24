@@ -603,29 +603,57 @@ class BotListener:
         # SIZING / SIZING MODE                            -> show modes and fixed lots
         # SIZING INDEX FIXED|RISK / SIZING STOCK ...      -> set per segment (until restart)
         # SIZING FIXED|RISK                               -> set both segments (until restart)
-        # SIZING INDEX|STOCK LOTS <n> / SIZING LOTS <n>   -> set fixed lots (saved)
+        # SIZING INDEX|STOCK LOTS <n> / SIZING LOTS <n>   -> set default fixed lots (saved)
+        # SIZING <ACCOUNT_ID> INDEX|STOCK LOTS <n|DEFAULT>
+        # SIZING <ACCOUNT_ID> LOTS <n|DEFAULT>
         if t in ("SIZING", "SIZING MODE", "POSITION SIZING", "POSITION_SIZING_MODE"):
             return "sizing_status"
+        sizing_prefix = r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)"
         m = re.fullmatch(
-            r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)\s+(INDEX|STOCK)\s+LOTS\s+(\d+)",
+            rf"{sizing_prefix}\s+(INDEX|STOCK)\s+LOTS\s+(\d+)",
             t,
         )
         if m:
             return f"sizing_lots:{m.group(1).lower()}:{int(m.group(2))}"
         m = re.fullmatch(
-            r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)\s+LOTS\s+(\d+)",
+            rf"{sizing_prefix}\s+LOTS\s+(\d+)",
             t,
         )
         if m:
             return f"sizing_lots:all:{int(m.group(1))}"
+        reserved_sizing_tokens = {
+            "INDEX",
+            "STOCK",
+            "LOTS",
+            "MODE",
+            "FIXED",
+            "RISK",
+            "ALL",
+        }
         m = re.fullmatch(
-            r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)\s+(INDEX|STOCK)\s+(FIXED|RISK)",
+            rf"{sizing_prefix}\s+([A-Z0-9_-]+)\s+(INDEX|STOCK)\s+LOTS\s+(\d+|DEFAULT)",
+            t,
+        )
+        if m and m.group(1) not in reserved_sizing_tokens:
+            value = m.group(3)
+            encoded = "DEFAULT" if value == "DEFAULT" else str(int(value))
+            return f"sizing_acct_lots:{m.group(1)}:{m.group(2).lower()}:{encoded}"
+        m = re.fullmatch(
+            rf"{sizing_prefix}\s+([A-Z0-9_-]+)\s+LOTS\s+(\d+|DEFAULT)",
+            t,
+        )
+        if m and m.group(1) not in reserved_sizing_tokens:
+            value = m.group(2)
+            encoded = "DEFAULT" if value == "DEFAULT" else str(int(value))
+            return f"sizing_acct_lots:{m.group(1)}:all:{encoded}"
+        m = re.fullmatch(
+            rf"{sizing_prefix}\s+(INDEX|STOCK)\s+(FIXED|RISK)",
             t,
         )
         if m:
             return f"sizing_{m.group(1).lower()}_{m.group(2).lower()}"
         m = re.fullmatch(
-            r"(?:SIZING|SIZING MODE|POSITION SIZING|POSITION_SIZING_MODE)\s+(FIXED|RISK)",
+            rf"{sizing_prefix}\s+(FIXED|RISK)",
             t,
         )
         if m:
@@ -826,6 +854,9 @@ class BotListener:
             f"(max {int(Config.STOCK_MAX_LOTS)})\n\n"
             "Use SIZING INDEX FIXED|RISK, SIZING STOCK FIXED|RISK, or SIZING FIXED|RISK (both).\n"
             "Use SIZING INDEX LOTS <n>, SIZING STOCK LOTS <n>, or SIZING LOTS <n> (both).\n"
+            "Those lot counts are the default for every account without an override.\n"
+            "Use SIZING <ACCOUNT_ID> INDEX|STOCK LOTS <n>, SIZING <ACCOUNT_ID> LOTS <n>,\n"
+            "or SIZING <ACCOUNT_ID> LOTS DEFAULT to set or clear a per-account override.\n"
             "Lot counts are saved. Fixed/risk mode applies until restart."
         )
 
@@ -1095,7 +1126,12 @@ class BotListener:
                 f"[STAGE 1] Admin investment updated for [{account_id}]: INR {amount:,.0f}"
             )
         elif command == "sizing_status":
-            await self.notifier.send(self._sizing_status_text())
+            text = self._sizing_status_text()
+            try:
+                extra = self.multi_account.fixed_lots_summary()
+            except Exception:
+                extra = ""
+            await self.notifier.send(f"{text}\n\n{extra}".strip())
         elif command == "sizing_all_fixed":
             Config.INDEX_POSITION_SIZING_MODE = "fixed"
             Config.STOCK_POSITION_SIZING_MODE = "fixed"
@@ -1146,8 +1182,65 @@ class BotListener:
             except ValueError as e:
                 await self.notifier.send(str(e))
                 return
+            override_ids = []
+            try:
+                override_ids = self.multi_account.accounts_with_fixed_lot_overrides()
+            except Exception:
+                override_ids = []
+            if override_ids:
+                note = (
+                    f"{note}\nAccounts with a per-account override keep their own lots: "
+                    + ", ".join(override_ids)
+                    + "."
+                )
             await self.notifier.send(note)
             logger.info(f"[STAGE 1] Fixed lots updated: {note.replace(chr(10), ' | ')}")
+        elif command.startswith("sizing_acct_lots:"):
+            parts = command.split(":")
+            if len(parts) != 4:
+                await self.notifier.send("Invalid account lot count command.")
+                return
+            account_id, scope, raw_count = parts[1], parts[2], parts[3]
+            clear = raw_count == "DEFAULT"
+            count = None
+            if not clear:
+                try:
+                    count = int(raw_count)
+                except ValueError:
+                    await self.notifier.send("Invalid lot count.")
+                    return
+            try:
+                if scope == "all":
+                    note = self.multi_account.update_fixed_lots(
+                        account_id,
+                        index=count,
+                        stock=count,
+                        clear_index=clear,
+                        clear_stock=clear,
+                    )
+                elif scope == "index":
+                    note = self.multi_account.update_fixed_lots(
+                        account_id,
+                        index=count,
+                        clear_index=clear,
+                    )
+                elif scope == "stock":
+                    note = self.multi_account.update_fixed_lots(
+                        account_id,
+                        stock=count,
+                        clear_stock=clear,
+                    )
+                else:
+                    await self.notifier.send("Invalid account lot count command.")
+                    return
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            await self.notifier.send(note)
+            logger.info(
+                f"[STAGE 1] Account fixed lots updated for [{account_id}]: "
+                f"{note.replace(chr(10), ' | ')}"
+            )
         elif command == "target_policy_status":
             await self.notifier.send(self._target_policy_status_text())
         elif command == "target_policy_usage":
@@ -1447,9 +1540,14 @@ class BotListener:
                 "- SIZING INDEX FIXED|RISK — set index sizing mode (until restart)\n"
                 "- SIZING STOCK FIXED|RISK — set stock sizing mode (until restart)\n"
                 "- SIZING FIXED|RISK — set both modes (until restart)\n"
-                "- SIZING INDEX LOTS <n> — set index fixed lots (1 to index max)\n"
-                "- SIZING STOCK LOTS <n> — set stock fixed lots (1 to stock max)\n"
-                "- SIZING LOTS <n> — set both fixed lot counts\n"
+                "- SIZING INDEX LOTS <n> — set default index fixed lots (1 to index max)\n"
+                "- SIZING STOCK LOTS <n> — set default stock fixed lots (1 to stock max)\n"
+                "- SIZING LOTS <n> — set both default fixed lot counts\n"
+                "- SIZING <ACCOUNT_ID> INDEX LOTS <n> — set index fixed lots for one account\n"
+                "- SIZING <ACCOUNT_ID> STOCK LOTS <n> — set stock fixed lots for one account\n"
+                "- SIZING <ACCOUNT_ID> LOTS <n> — set both fixed lot counts for one account\n"
+                "- SIZING <ACCOUNT_ID> INDEX|STOCK LOTS DEFAULT — clear that account override\n"
+                "- SIZING <ACCOUNT_ID> LOTS DEFAULT — clear both overrides for one account\n"
                 "- TRAIL — show 1-lot trail and target split ratios\n"
                 "- TRAIL ON|OFF — aim 1-lot runners at the last target, or book them at T1\n"
                 "- SPLIT — show the same target policy\n"

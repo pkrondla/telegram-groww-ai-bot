@@ -248,8 +248,17 @@ that page (under the *Generate API key* dropdown), then store:
 
 ```json
 [{"account_id":"acc1","display_name":"Account 1","enabled":true,
-  "api_key":"<TOTP token>","totp_secret":"<TOTP secret>","account_capital_inr":500000}]
+  "api_key":"<TOTP token>","totp_secret":"<TOTP secret>","account_capital_inr":500000,
+  "index_order_lots":2,"stock_order_lots":1}]
 ```
+
+`index_order_lots` and `stock_order_lots` are optional. When set, that account
+uses those fixed-mode lot counts. When omitted, it uses `INDEX_ORDER_LOTS_COUNT`
+and `STOCK_ORDER_LOTS_COUNT`. Admin commands `SIZING <ACCOUNT_ID> INDEX|STOCK LOTS <n>`
+and `SIZING <ACCOUNT_ID> LOTS DEFAULT` update the running process and `.env` when
+that file exists. A later CD deploy rewrites `.env` from `GROWW_ACCOUNTS_JSON`,
+so persist the same per-account lots in the GitHub variable if they should
+survive a redeploy.
 
 When two or more accounts are enabled, each object also needs a unique
 `source_ip` (private IPv4 on the bot host) and `static_ip` (the Elastic IP

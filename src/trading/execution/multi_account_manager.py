@@ -44,6 +44,8 @@ class MultiAccountExecutionManager:
             api_key=acc.api_key,
             totp_secret=acc.totp_secret,
             account_capital_inr=acc.account_capital_inr,
+            index_order_lots=acc.index_order_lots,
+            stock_order_lots=acc.stock_order_lots,
             source_ip=acc.source_ip,
             static_ip=acc.static_ip,
         )
@@ -153,6 +155,122 @@ class MultiAccountExecutionManager:
             f"Accounts: {changed_text}\n"
             f"{persist_note}\n"
             "Applies immediately to risk-based sizing for new entries."
+        )
+
+    def _effective_fixed_lots(self, acc: AccountConfig, *, is_index: bool) -> tuple[int, bool]:
+        override = acc.index_order_lots if is_index else acc.stock_order_lots
+        default = (
+            int(Config.INDEX_ORDER_LOTS_COUNT)
+            if is_index
+            else int(Config.STOCK_ORDER_LOTS_COUNT)
+        )
+        cap = int(Config.INDEX_MAX_LOTS if is_index else Config.STOCK_MAX_LOTS)
+        if override is None:
+            return max(1, default), False
+        return min(cap, max(1, int(override))), True
+
+    def _fixed_lots_line(self, acc: AccountConfig) -> str:
+        index_lots, index_override = self._effective_fixed_lots(acc, is_index=True)
+        stock_lots, stock_override = self._effective_fixed_lots(acc, is_index=False)
+        state = "ENABLED" if acc.enabled else "DISABLED"
+        return (
+            f"[{acc.account_id}] {acc.display_name} | {state}\n"
+            f"  index: {index_lots} ({'override' if index_override else 'default'})\n"
+            f"  stock: {stock_lots} ({'override' if stock_override else 'default'})"
+        )
+
+    def accounts_with_fixed_lot_overrides(self) -> list[str]:
+        return [
+            acc.account_id
+            for acc in self._accounts.values()
+            if acc.index_order_lots is not None or acc.stock_order_lots is not None
+        ]
+
+    def fixed_lots_summary(self, account_id: str | None = None) -> str:
+        lines = [
+            "Per-account fixed lots",
+            (
+                f"Defaults: index {int(Config.INDEX_ORDER_LOTS_COUNT)} "
+                f"(max {int(Config.INDEX_MAX_LOTS)}), "
+                f"stock {int(Config.STOCK_ORDER_LOTS_COUNT)} "
+                f"(max {int(Config.STOCK_MAX_LOTS)})"
+            ),
+        ]
+        if account_id:
+            acc = self._find_account(account_id)
+            lines.append(self._fixed_lots_line(acc))
+        else:
+            for acc in self._accounts.values():
+                lines.append(self._fixed_lots_line(acc))
+        lines.append(
+            "\nAccounts without an override use the defaults.\n"
+            "Set with SIZING <ACCOUNT_ID> INDEX|STOCK LOTS <n> or "
+            "SIZING <ACCOUNT_ID> LOTS <n>.\n"
+            "Clear with SIZING <ACCOUNT_ID> INDEX|STOCK LOTS DEFAULT or "
+            "SIZING <ACCOUNT_ID> LOTS DEFAULT."
+        )
+        return "\n".join(lines)
+
+    def update_fixed_lots(
+        self,
+        account_id: str,
+        *,
+        index: int | None = None,
+        stock: int | None = None,
+        clear_index: bool = False,
+        clear_stock: bool = False,
+    ) -> str:
+        if index is None and stock is None and not clear_index and not clear_stock:
+            raise ValueError("No fixed lot count to update.")
+
+        errors: list[str] = []
+        parsed_index = None
+        parsed_stock = None
+        if index is not None and not clear_index:
+            parsed_index = env_file.parse_fixed_lots(index, cap=int(Config.INDEX_MAX_LOTS))
+            if parsed_index is None:
+                errors.append(
+                    f"Index fixed lots must be a whole number from 1 to {int(Config.INDEX_MAX_LOTS)}."
+                )
+        if stock is not None and not clear_stock:
+            parsed_stock = env_file.parse_fixed_lots(stock, cap=int(Config.STOCK_MAX_LOTS))
+            if parsed_stock is None:
+                errors.append(
+                    f"Stock fixed lots must be a whole number from 1 to {int(Config.STOCK_MAX_LOTS)}."
+                )
+        if errors:
+            raise ValueError(" ".join(errors))
+
+        new_json, matched_id, env_file_written = env_file.persist_account_fixed_lots(
+            Config.GROWW_ACCOUNTS_JSON,
+            account_id,
+            index_lots=parsed_index,
+            stock_lots=parsed_stock,
+            clear_index=clear_index,
+            clear_stock=clear_stock,
+        )
+        Config.GROWW_ACCOUNTS_JSON = new_json
+        parsed = {item.account_id: item for item in parse_accounts_json(new_json)}
+        updated = parsed[matched_id]
+        self._accounts[matched_id] = updated
+        runtime = self._runtimes.get(matched_id)
+        if runtime is not None:
+            runtime.config = updated
+            runtime.trader.index_order_lots = updated.index_order_lots
+            runtime.trader.stock_order_lots = updated.stock_order_lots
+
+        persist_note = (
+            f"Saved to {env_file.dotenv_path()}."
+            if env_file_written
+            else f"No .env file at {env_file.dotenv_path()} — applied for this process only."
+        )
+        return (
+            "Account fixed lots\n"
+            f"{self._fixed_lots_line(updated)}\n\n"
+            f"{persist_note} Applies immediately for new entries and on restart.\n"
+            "Open trades and queued orders keep their current quantity.\n"
+            "A later CD deploy rewrites .env from GROWW_ACCOUNTS_JSON, so keep the "
+            "same per-account lots in that GitHub variable if they should survive."
         )
 
     def accounts_summary(self) -> str:

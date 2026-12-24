@@ -473,6 +473,7 @@ class Config:
             f"Stock: {new_stock} (max {int(cls.STOCK_MAX_LOTS)})\n\n"
             f"{where} Applies immediately for new entries and on restart.\n"
             "Open trades and queued orders keep their current quantity.\n"
+            "Accounts without a per-account override use these defaults.\n"
             "Fixed/risk mode is unchanged and still resets on restart."
         )
 

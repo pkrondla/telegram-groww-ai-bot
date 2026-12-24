@@ -182,6 +182,7 @@ jobs:
           python - <<'PY'
           import os
           import sys
+          import json
           import base64
           import winrm
 
@@ -199,6 +200,20 @@ jobs:
 
           def clean(name: str) -> str:
               return str(os.environ.get(name, "")).replace("\r", "").replace("\n", "\\n")
+
+          def compact_accounts_json() -> str:
+              # GitHub variables may be pretty-printed. .env is one KEY=VALUE line,
+              # and rewriting those newlines as \n would make the JSON invalid.
+              raw = str(os.environ.get("GROWW_ACCOUNTS_JSON", "")).strip()
+              if not raw:
+                  return ""
+              try:
+                  parsed = json.loads(raw)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"GROWW_ACCOUNTS_JSON is not valid JSON: {exc}") from exc
+              if not isinstance(parsed, list):
+                  raise SystemExit("GROWW_ACCOUNTS_JSON must be a JSON array.")
+              return json.dumps(parsed, separators=(",", ":"), ensure_ascii=True)
 
           def run_ps(script: str, name: str) -> None:
               r = session.run_ps(script)
@@ -225,7 +240,7 @@ jobs:
               "DB_PATH=data/trading_bot.db",
               f"OPENAI_API_KEY={clean('OPENAI_API_KEY')}",
               f"OPENAI_MODEL={clean('OPENAI_MODEL')}",
-              f"GROWW_ACCOUNTS_JSON={clean('GROWW_ACCOUNTS_JSON')}",
+              f"GROWW_ACCOUNTS_JSON={compact_accounts_json()}",
               f"DRY_RUN={clean('DRY_RUN')}",
               f"INDEX_ORDER_LOTS_COUNT={clean('INDEX_ORDER_LOTS_COUNT')}",
               f"STOCK_ORDER_LOTS_COUNT={clean('STOCK_ORDER_LOTS_COUNT')}",
@@ -423,7 +438,28 @@ jobs:
               Invoke-Native { nssm set $serviceName Start SERVICE_AUTO_START } "nssm set Start" | Out-Null
               Invoke-Native { nssm set $serviceName AppExit Default Restart } "nssm set AppExit" | Out-Null
               Invoke-Native { nssm set $serviceName AppThrottle 15000 } "nssm set AppThrottle" | Out-Null
-              Invoke-Native { nssm start $serviceName } "nssm start" | Out-Null
+              $startOutput = nssm start $serviceName 2>&1
+              if ($startOutput) { $startOutput | ForEach-Object { Write-Host $_ } }
+              if ($LASTEXITCODE -ne 0) {
+                Write-Host "---- nssm status ----"
+                nssm status $serviceName
+                Write-Host "---- bot-error.log (tail) ----"
+                if (Test-Path (Join-Path $logsDir "bot-error.log")) {
+                  Get-Content (Join-Path $logsDir "bot-error.log") -Tail 80
+                }
+                Write-Host "---- bot.log (tail) ----"
+                if (Test-Path (Join-Path $logsDir "bot.log")) {
+                  Get-Content (Join-Path $logsDir "bot.log") -Tail 80
+                }
+                $tradingLog = Get-ChildItem -Path $logsDir -Filter "trading_*.log" -ErrorAction SilentlyContinue |
+                  Sort-Object LastWriteTime -Descending |
+                  Select-Object -First 1
+                if ($tradingLog) {
+                  Write-Host "---- $($tradingLog.Name) (tail) ----"
+                  Get-Content $tradingLog.FullName -Tail 80
+                }
+                throw "nssm start failed with exit code $LASTEXITCODE"
+              }
               Start-Sleep -Seconds 3
               $status = (nssm status $serviceName).Trim()
               if ($status -ne "SERVICE_RUNNING") { throw "Service failed to start: $status" }

@@ -239,6 +239,8 @@ Store this as the GitHub repository **variable** `GROWW_ACCOUNTS_JSON`
 (Settings → Secrets and variables → Actions → Variables). CD reads that variable
 first. A same-named secret is used only when the variable is empty, so an existing
 secret keeps the next deploy working until you copy it over and delete the secret.
+Pretty-printed JSON is fine. EC2 CD compactifies it onto one `.env` line before
+the bot starts.
 
 The bot logs in to Groww with the TOTP flow, so nothing needs approving on the Groww
 Cloud API Keys page each day. Generate the credentials with **Generate TOTP token** on

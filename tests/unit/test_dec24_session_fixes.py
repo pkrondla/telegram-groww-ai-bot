@@ -308,6 +308,8 @@ class TestDec24Execution(unittest.TestCase):
     def test_exit_cancels_pending_for_same_contract(self):
         t = _trader()
         t.bind_signal_channel(CHANNEL)
+        # EXIT_ALL is queued when IST market is closed (weekends / off hours).
+        t._market_window_state_ist = MagicMock(return_value="open")
         t._save_active_trade(
             WEEKLY_PE,
             t.DRY_RUN_PLACEHOLDER_ORDER_ID,

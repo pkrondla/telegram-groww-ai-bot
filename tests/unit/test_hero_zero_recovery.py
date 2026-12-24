@@ -33,7 +33,10 @@ class _FakeGrowwAPI:
 _groww.GrowwAPI = _FakeGrowwAPI
 sys.modules.setdefault("growwapi", _groww)
 
+from src.core.config import Config  # noqa: E402
 from src.integrations.ai.assistant import Assistant  # noqa: E402
+
+Config.NEW_ENTRY_CUTOFF_ENABLED = False
 from src.integrations.telegram.listener import collapse_reply_ancestor_texts  # noqa: E402
 from src.trading.execution.trader import Trader  # noqa: E402
 from src.trading.state.state_engine import StateEngine  # noqa: E402

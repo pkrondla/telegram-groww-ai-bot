@@ -17,6 +17,8 @@ os.environ.setdefault("OPENAI_API_KEY", "x")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.core.config import Config  # noqa: E402
+
+Config.NEW_ENTRY_CUTOFF_ENABLED = False
 from src.core.env_file import format_signal_channels, parse_signal_channels  # noqa: E402
 from src.core.models import TradeSignal  # noqa: E402
 from src.persistence.db import Database  # noqa: E402

@@ -16,6 +16,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.core.config import Config
 from src.core.env_file import persist_env_bool
+
+Config.NEW_ENTRY_CUTOFF_ENABLED = False
 from src.core.models import TradeLeg, TradeSignal
 from src.integrations.telegram.listener import BotListener
 from src.trading.execution.trader import Trader

@@ -658,6 +658,23 @@ class BotListener:
         )
         if m:
             return f"sizing_all_{m.group(1).lower()}"
+        # New-entry cutoff (runtime + persist). Management is not gated.
+        # CUTOFF / CUTOFF STATUS                 -> show cutoff
+        # CUTOFF ON|OFF                          -> enable or disable
+        # CUTOFF 15:15                           -> set new-entry cutoff
+        # CUTOFF FILL 15:20                      -> set queued-fill deadline
+        if t in ("CUTOFF", "CUTOFF STATUS", "NEW ENTRY CUTOFF", "ENTRY CUTOFF"):
+            return "cutoff_status"
+        m = re.fullmatch(r"(?:CUTOFF|NEW ENTRY CUTOFF|ENTRY CUTOFF)\s+(ON|OFF|TRUE|FALSE|ENABLE|DISABLE)", t)
+        if m:
+            enabled = m.group(1) in ("ON", "TRUE", "ENABLE")
+            return f"cutoff_{'on' if enabled else 'off'}"
+        m = re.fullmatch(r"(?:CUTOFF|NEW ENTRY CUTOFF|ENTRY CUTOFF)\s+FILL\s+(\d{1,2}:\d{2})", t)
+        if m:
+            return f"cutoff_fill:{m.group(1)}"
+        m = re.fullmatch(r"(?:CUTOFF|NEW ENTRY CUTOFF|ENTRY CUTOFF)\s+(\d{1,2}:\d{2})", t)
+        if m:
+            return f"cutoff_set:{m.group(1)}"
         # F&O entry gates (runtime + persist):
         # FNO / TRADE SCOPE                         -> show current gates
         # FNO INDEX ON|OFF / TRADES STOCK OFF       -> set one segment
@@ -861,6 +878,24 @@ class BotListener:
         )
 
     @staticmethod
+    def _cutoff_status_text(persist_note: str = "", extra: str = "") -> str:
+        state = "ON" if Config.NEW_ENTRY_CUTOFF_ENABLED else "OFF"
+        lines = [
+            "New-entry cutoff",
+            f"Enabled: {state}",
+            f"No new entries after: {Config.cutoff_hhmm()} IST",
+            f"Queued fills allowed until: {Config.fill_deadline_hhmm()} IST",
+            "",
+            "Use CUTOFF ON|OFF, CUTOFF HH:MM, or CUTOFF FILL HH:MM.",
+            "Running trades are still managed until market close.",
+        ]
+        if persist_note:
+            lines.append(persist_note)
+        if extra:
+            lines.append(extra)
+        return "\n".join(lines)
+
+    @staticmethod
     def _fno_status_text(persist_note: str = "", extra: str = "") -> str:
         index_on = "ON" if Config.INDEX_FNO_ENABLED else "OFF"
         stock_on = "ON" if Config.STOCK_FNO_ENABLED else "OFF"
@@ -1045,6 +1080,10 @@ class BotListener:
                 f"State: {self.multi_account.status_summary()}",
                 f"Index F&O: {index_fno}",
                 f"Stock F&O: {stock_fno}",
+                (
+                    f"New-entry cutoff: {'ON' if Config.NEW_ENTRY_CUTOFF_ENABLED else 'OFF'} "
+                    f"after {Config.cutoff_hhmm()} IST, fills until {Config.fill_deadline_hhmm()} IST"
+                ),
                 f"1-lot trail: {trail_on}",
                 f"Target splits: {Config.TARGET_SPLIT_2} / {Config.TARGET_SPLIT_3}",
             ]
@@ -1277,6 +1316,44 @@ class BotListener:
                 return
             await self.notifier.send(note)
             logger.info(f"[STAGE 1] Target split updated: {note.replace(chr(10), ' | ')}")
+        elif command == "cutoff_status":
+            await self.notifier.send(self._cutoff_status_text())
+        elif command in ("cutoff_on", "cutoff_off"):
+            try:
+                note = Config.set_new_entry_cutoff(enabled=command == "cutoff_on")
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            extra = ""
+            if command == "cutoff_on":
+                extra_parts: list[str] = []
+                for account_id, rt in self.multi_account.enabled_runtimes().items():
+                    msgs = await asyncio.to_thread(rt.trader.process_pending_queue)
+                    if msgs:
+                        extra_parts.append(f"[{account_id}]\n" + "\n".join(msgs))
+                extra = "\n".join(extra_parts)
+            await self.notifier.send(self._cutoff_status_text(note, extra) if extra else note)
+            logger.info(
+                f"[STAGE 1] New-entry cutoff {'enabled' if command == 'cutoff_on' else 'disabled'}."
+            )
+        elif command.startswith("cutoff_set:"):
+            raw = command.split(":", 1)[1]
+            try:
+                note = Config.set_new_entry_cutoff(cutoff_ist=raw)
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            await self.notifier.send(note)
+            logger.info(f"[STAGE 1] New-entry cutoff set to {raw} IST.")
+        elif command.startswith("cutoff_fill:"):
+            raw = command.split(":", 1)[1]
+            try:
+                note = Config.set_new_entry_cutoff(fill_deadline_ist=raw)
+            except ValueError as e:
+                await self.notifier.send(str(e))
+                return
+            await self.notifier.send(note)
+            logger.info(f"[STAGE 1] Queued-entry fill deadline set to {raw} IST.")
         elif command == "fno_status":
             await self.notifier.send(self._fno_status_text())
         elif command == "fno_index_on":
@@ -1558,6 +1635,10 @@ class BotListener:
                 "- FNO STOCK ON|OFF — allow or skip new stock F&O entries\n"
                 "- FNO ALL ON — enable both segments\n"
                 "- FNO NONE — disable new F&O entries (open trades still managed)\n"
+                "- CUTOFF — show the new-entry cutoff and queued-fill deadline\n"
+                "- CUTOFF ON|OFF — enable or disable the new-entry cutoff\n"
+                "- CUTOFF HH:MM — set the new-entry cutoff (default 15:15 IST)\n"
+                "- CUTOFF FILL HH:MM — set how late a pre-cutoff queued entry may still fill\n"
                 "- PAUSE — ignore all incoming signals\n"
                 "- RESUME — resume signal processing\n"
                 "- KILL — emergency stop (restart required)\n"

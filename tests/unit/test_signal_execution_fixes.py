@@ -29,6 +29,8 @@ sys.modules.setdefault("growwapi", growwapi_stub)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.core.config import Config  # noqa: E402
+
+Config.NEW_ENTRY_CUTOFF_ENABLED = False
 from src.core.logger import redact_secrets  # noqa: E402
 from src.core.models import TradeSignal  # noqa: E402
 from src.integrations.ai.assistant import Assistant  # noqa: E402

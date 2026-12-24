@@ -28,7 +28,10 @@ sys.modules.setdefault("growwapi", growwapi_stub)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from src.core.config import Config  # noqa: E402
 from src.trading.execution.trader import Trader  # noqa: E402
+
+Config.NEW_ENTRY_CUTOFF_ENABLED = False
 
 
 def _trader() -> Trader:

@@ -1,5 +1,8 @@
+import datetime
 import os
+import re
 import sys
+import pytz
 from dotenv import load_dotenv
 from src.core.env_file import (
     SignalChannel,
@@ -12,6 +15,8 @@ from src.core.env_file import (
     parse_fixed_lots,
     parse_signal_channels,
     parse_target_split,
+    persist_env_bool,
+    persist_env_value,
     remove_env_var,
     save_fixed_lots,
     save_target_policy,
@@ -165,6 +170,143 @@ class Config:
         if stock_blocked:
             return "Stock F&O disabled"
         return None
+
+    # New entries only. Running-trade management continues until MARKET_CLOSE_TIME_IST.
+    NEW_ENTRY_CUTOFF_ENABLED = os.getenv("NEW_ENTRY_CUTOFF_ENABLED", "true").lower() == "true"
+    NEW_ENTRY_CUTOFF_IST = os.getenv("NEW_ENTRY_CUTOFF_IST", "15:15").strip() or "15:15"
+    NEW_ENTRY_FILL_DEADLINE_IST = os.getenv("NEW_ENTRY_FILL_DEADLINE_IST", "15:20").strip() or "15:20"
+
+    @staticmethod
+    def parse_hhmm_ist(raw) -> str | None:
+        """Canonical HH:MM, or None when the value is not a clock time."""
+        text = str(raw or "").strip()
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+        if not match:
+            return None
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            return None
+        return f"{hour:02d}:{minute:02d}"
+
+    @classmethod
+    def _hhmm_or_default(cls, raw, default: str) -> str:
+        return cls.parse_hhmm_ist(raw) or default
+
+    @staticmethod
+    def _now_ist() -> datetime.datetime:
+        return datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
+
+    @classmethod
+    def _ist_clock(cls, now: datetime.datetime | None = None) -> datetime.datetime:
+        current = now or cls._now_ist()
+        ist = pytz.timezone("Asia/Kolkata")
+        if current.tzinfo is None:
+            return ist.localize(current)
+        return current.astimezone(ist)
+
+    @classmethod
+    def _clock_on_day(cls, now: datetime.datetime, hhmm: str) -> datetime.datetime:
+        parsed = cls.parse_hhmm_ist(hhmm) or "00:00"
+        hour, minute = (int(part) for part in parsed.split(":"))
+        return now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+    @classmethod
+    def cutoff_hhmm(cls) -> str:
+        return cls._hhmm_or_default(cls.NEW_ENTRY_CUTOFF_IST, "15:15")
+
+    @classmethod
+    def fill_deadline_hhmm(cls) -> str:
+        cutoff = cls.cutoff_hhmm()
+        fill = cls._hhmm_or_default(cls.NEW_ENTRY_FILL_DEADLINE_IST, "15:20")
+        return fill if fill >= cutoff else cutoff
+
+    @classmethod
+    def new_entry_cutoff_reason(cls, *, now: datetime.datetime | None = None) -> str | None:
+        """Skip brand-new entries at or after the IST cutoff. Management is not gated."""
+        if not cls.NEW_ENTRY_CUTOFF_ENABLED:
+            return None
+        current = cls._ist_clock(now)
+        cutoff = cls.cutoff_hhmm()
+        if current >= cls._clock_on_day(current, cutoff):
+            return f"New entries closed after {cutoff} IST"
+        return None
+
+    @classmethod
+    def queued_entry_fill_block_reason(
+        cls,
+        item: dict | None = None,
+        *,
+        now: datetime.datetime | None = None,
+    ) -> str | None:
+        """
+        Drop a queued entry after the fill deadline, or if it was created at/after cutoff.
+        Entries queued before the cutoff may still fill until the deadline.
+        """
+        if not cls.NEW_ENTRY_CUTOFF_ENABLED:
+            return None
+        current = cls._ist_clock(now)
+        cutoff = cls.cutoff_hhmm()
+        fill = cls.fill_deadline_hhmm()
+        if current >= cls._clock_on_day(current, fill):
+            return f"Queued entry fill window closed at {fill} IST"
+        cutoff_dt = cls._clock_on_day(current, cutoff)
+        if current < cutoff_dt:
+            return None
+        created_raw = (item or {}).get("created_at")
+        try:
+            created_ts = float(created_raw)
+        except (TypeError, ValueError):
+            created_ts = current.timestamp()
+        created = datetime.datetime.fromtimestamp(created_ts, tz=current.tzinfo)
+        if created >= cutoff_dt:
+            return f"New entries closed after {cutoff} IST"
+        return None
+
+    @classmethod
+    def set_new_entry_cutoff(
+        cls,
+        *,
+        enabled: bool | None = None,
+        cutoff_ist: str | None = None,
+        fill_deadline_ist: str | None = None,
+    ) -> str:
+        """Update the new-entry cutoff in memory and persist it when .env exists."""
+        new_enabled = cls.NEW_ENTRY_CUTOFF_ENABLED if enabled is None else bool(enabled)
+        new_cutoff = cls.cutoff_hhmm()
+        new_fill = cls.fill_deadline_hhmm()
+        if cutoff_ist is not None:
+            parsed = cls.parse_hhmm_ist(cutoff_ist)
+            if parsed is None:
+                raise ValueError("Cutoff time must be HH:MM IST.")
+            new_cutoff = parsed
+        if fill_deadline_ist is not None:
+            parsed = cls.parse_hhmm_ist(fill_deadline_ist)
+            if parsed is None:
+                raise ValueError("Fill deadline must be HH:MM IST.")
+            new_fill = parsed
+        if new_fill < new_cutoff:
+            raise ValueError("Fill deadline must be at or after the new-entry cutoff.")
+
+        cls.NEW_ENTRY_CUTOFF_ENABLED = new_enabled
+        cls.NEW_ENTRY_CUTOFF_IST = new_cutoff
+        cls.NEW_ENTRY_FILL_DEADLINE_IST = new_fill
+        written = persist_env_bool("NEW_ENTRY_CUTOFF_ENABLED", new_enabled)
+        written = persist_env_value("NEW_ENTRY_CUTOFF_IST", new_cutoff) or written
+        written = persist_env_value("NEW_ENTRY_FILL_DEADLINE_IST", new_fill) or written
+        persist_note = (
+            f"Saved to {dotenv_path()}."
+            if written
+            else f"No .env file at {dotenv_path()} — applied for this process only."
+        )
+        state = "ON" if new_enabled else "OFF"
+        return (
+            "New-entry cutoff\n"
+            f"Enabled: {state}\n"
+            f"No new entries after: {new_cutoff} IST\n"
+            f"Queued fills allowed until: {new_fill} IST\n\n"
+            f"{persist_note} Applies immediately.\n"
+            "Running trades are still managed until market close."
+        )
 
     # When LTP is outside the signal entry_range, queue and retry instead of permanently skipping
     ENTRY_QUEUE_ENABLED = os.getenv("ENTRY_QUEUE_ENABLED", "true").lower() == "true"
@@ -586,4 +728,6 @@ Config.SINGLE_LOT_TRAIL_ENABLED = (
 Config.TARGET_SPLIT_2 = os.getenv("TARGET_SPLIT_2", Config.TARGET_SPLIT_2).strip()
 Config.TARGET_SPLIT_3 = os.getenv("TARGET_SPLIT_3", Config.TARGET_SPLIT_3).strip()
 load_telegram_chat_overrides(Config.DB_PATH)
+Config.NEW_ENTRY_CUTOFF_IST = Config.cutoff_hhmm()
+Config.NEW_ENTRY_FILL_DEADLINE_IST = Config.fill_deadline_hhmm()
 

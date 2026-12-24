@@ -163,7 +163,16 @@ def persist_env_bool(key: str, value: bool, path: Path | None = None) -> bool:
 
     Returns True when the dotenv file was written.
     """
-    text = "true" if value else "false"
+    return persist_env_value(key, "true" if value else "false", path)
+
+
+def persist_env_value(key: str, value: str, path: Path | None = None) -> bool:
+    """
+    Update an env var in os.environ and in .env when that file exists.
+
+    Returns True when the dotenv file was written.
+    """
+    text = str(value)
     os.environ[str(key)] = text
     env_path = path or dotenv_path()
     if env_path.exists():

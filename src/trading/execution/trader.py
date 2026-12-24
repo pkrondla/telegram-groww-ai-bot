@@ -8595,7 +8595,7 @@ class Trader:
             except (TypeError, ValueError, AttributeError):
                 pending_channel = 0
             self.bind_signal_channel(pending_channel)
-            blocked = self._pending_fno_block_reason(p)
+            blocked = self._pending_fno_block_reason(p) or Config.queued_entry_fill_block_reason(p)
             if blocked:
                 kid = p.get("id", "?")
                 if p.get("kind") == "limit_single" and self.place_entry_orders and self.client:
@@ -8605,7 +8605,7 @@ class Trader:
                         try:
                             self.client.cancel_order(groww_order_id=oid, segment=seg)
                         except Exception as ce:
-                            logger.debug(f"Cancel limit on F&O gate: {ce}")
+                            logger.debug(f"Cancel limit on entry gate: {ce}")
                 psym = self._pending_item_display_symbol(p) or "pending entry"
                 out.append(f"⏭️ {blocked} — dropped queued {psym} (queue id={kid}).")
                 continue
@@ -9374,7 +9374,9 @@ class Trader:
         action_upper = str((trade_data or {}).get("action") or "").upper()
         is_spread_entry = bool((trade_data or {}).get("spread") and (trade_data or {}).get("legs"))
         if action_upper in ("BUY", "SELL") or is_spread_entry:
-            reason = Config.fno_entry_block_reason(trade_data=trade_data)
+            reason = Config.new_entry_cutoff_reason() or Config.fno_entry_block_reason(
+                trade_data=trade_data
+            )
             if reason:
                 symbol = (
                     str((trade_data or {}).get("trading_symbol") or "").strip()

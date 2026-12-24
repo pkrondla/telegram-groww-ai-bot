@@ -754,7 +754,16 @@ class StateEngine:
         return None
 
     def _blocked_entry_message(self, signal: TradeSignal) -> str | None:
-        """Skip new entries when that F&O segment is disabled. Management is not gated."""
+        """Skip new entries after the IST cutoff or when that F&O segment is disabled."""
+        cutoff_reason = Config.new_entry_cutoff_reason()
+        if cutoff_reason:
+            label = str(signal.trading_symbol or "").strip()
+            if not label and signal.legs:
+                label = str(getattr(signal.legs[0], "trading_symbol", "") or "").strip()
+            if not label:
+                label = "signal"
+            logger.info(f"[STAGE 3] {cutoff_reason} — skipped {label}.")
+            return f"⏭️ {cutoff_reason} — skipped {label}."
         symbols: list[str] = []
         if signal.is_spread:
             for leg in signal.legs or []:

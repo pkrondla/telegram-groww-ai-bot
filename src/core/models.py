@@ -16,6 +16,14 @@ def _to_positive_float_list(values) -> list[float]:
     return out
 
 
+def _to_positive_int(value) -> int:
+    try:
+        n = int(float(value))
+    except Exception:
+        return 0
+    return n if n > 0 else 0
+
+
 @dataclass
 class TradeLeg:
     """Single leg of an option trade (entry or spread leg)."""
@@ -32,6 +40,7 @@ class TradeLeg:
     target: float = 0.0
     size_override_mode: str = ""
     size_override_reason: str = ""
+    signal_lots: int = 0
     spread_leg: bool = False
 
     @property
@@ -67,6 +76,7 @@ class TradeSignal:
     targets: list[float] = field(default_factory=list)
     size_override_mode: str = ""
     size_override_reason: str = ""
+    signal_lots: int = 0
     target_leg_index: int = 0
     clear_stop_loss: bool = False
     signal_channel_id: int = 0
@@ -107,12 +117,20 @@ class TradeSignal:
                     target=float(leg_dict.get("target", 0) or 0),
                     size_override_mode=str(leg_dict.get("size_override_mode", data.get("size_override_mode", "")) or ""),
                     size_override_reason=str(leg_dict.get("size_override_reason", data.get("size_override_reason", "")) or ""),
+                    signal_lots=_to_positive_int(leg_dict.get("signal_lots", data.get("signal_lots", 0))),
                     spread_leg=True,
                 ))
+            spread_lots = _to_positive_int(data.get("signal_lots", 0))
+            if spread_lots <= 0:
+                for leg in legs:
+                    if int(leg.signal_lots or 0) > 0:
+                        spread_lots = int(leg.signal_lots)
+                        break
             return cls(
                 action="SPREAD",
                 is_spread=True,
                 legs=legs,
+                signal_lots=spread_lots,
                 raw_child_text=raw_child,
                 raw_parent_text=raw_parent,
                 is_reply=is_reply,
@@ -134,6 +152,7 @@ class TradeSignal:
             targets=_to_positive_float_list(data.get("targets") or []),
             size_override_mode=str(data.get("size_override_mode", "") or ""),
             size_override_reason=str(data.get("size_override_reason", "") or ""),
+            signal_lots=_to_positive_int(data.get("signal_lots", 0)),
             target_leg_index=int(float(data.get("target_leg_index", 0) or 0)),
             clear_stop_loss=bool(data.get("clear_stop_loss") or data.get("clear_sl")),
             signal_channel_id=int(float(data.get("signal_channel_id", 0) or 0)),
@@ -147,9 +166,11 @@ class TradeSignal:
     def to_legacy_dict(self) -> dict:
         """Convert back to the dict format expected by Trader for backward compatibility."""
         if self.is_spread:
+            spread_lots = int(self.signal_lots or 0)
             return {
                 "spread": True,
                 "signal_channel_id": int(self.signal_channel_id or 0),
+                "signal_lots": spread_lots,
                 "legs": [
                     {
                         "action": leg.action,
@@ -170,6 +191,7 @@ class TradeSignal:
                         "is_trade": True,
                         "size_override_mode": self.size_override_mode,
                         "size_override_reason": self.size_override_reason,
+                        "signal_lots": int(leg.signal_lots or spread_lots or 0),
                     }
                     for leg in self.legs
                 ],
@@ -193,6 +215,7 @@ class TradeSignal:
             "is_trade": True,
             "size_override_mode": self.size_override_mode,
             "size_override_reason": self.size_override_reason,
+            "signal_lots": int(self.signal_lots or 0),
             "target_leg_index": int(self.target_leg_index or 0),
             "clear_stop_loss": bool(self.clear_stop_loss),
             "signal_channel_id": int(self.signal_channel_id or 0),

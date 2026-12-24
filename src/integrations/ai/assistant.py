@@ -342,6 +342,16 @@ class Assistant:
         "REDUCE QTY",
         "TRADE SMALL",
     )
+    # Channel lot counts: LOTS: 2 / QTY 2 / 2 LOTS. QTY always means lots.
+    _SIGNAL_LOTS_RE = re.compile(
+        r"(?:"
+        r"\b(?:NO[ \t]+OF[ \t]+|NUMBER[ \t]+OF[ \t]+)?(?:LOTS?|QTY|QUANTITY)\b"
+        r"[ \t]*[:=\-]?[ \t]*(\d+)\b"
+        r"|"
+        r"\b(\d+)[ \t]*(?:LOTS?|QTY|QUANTITY)\b"
+        r")",
+        re.IGNORECASE,
+    )
 
     def __init__(self):
         self.api_key = Config.OPENAI_API_KEY
@@ -1802,6 +1812,15 @@ Rules:
         """
         Takes a raw Telegram message and returns a structured dictionary if it's a trade.
         """
+        data = self._parse_signal_raw(message)
+        if isinstance(data, dict):
+            return self._attach_signal_lots(data, message)
+        return data
+
+    def _parse_signal_raw(self, message):
+        """
+        Takes a raw Telegram message and returns a structured dictionary if it's a trade.
+        """
         logger.info("[STAGE 2] AI parser started.")
         text, parent_text, is_reply, child_text = self._coerce_message_parts(message)
 
@@ -2733,3 +2752,57 @@ Return is_trade: false for:
             if phrase in n:
                 return "FIXED", phrase
         return "", ""
+
+    @classmethod
+    def _extract_signal_lots(cls, text: str) -> int:
+        """
+        Return the lot count stated on a channel signal.
+
+        LOTS / QTY / QUANTITY always mean lots, never broker contract quantity.
+        Ignore LOT SIZE, PER LOT, and recap lines such as '4035/ LOT'.
+        """
+        raw = str(text or "")
+        if not raw.strip():
+            return 0
+        last = 0
+        for match in cls._SIGNAL_LOTS_RE.finditer(raw):
+            token = str(match.group(0) or "")
+            if re.search(r"\bLOT\s+SIZE\b", token, re.IGNORECASE):
+                continue
+            start = match.start()
+            prefix = raw[max(0, start - 8) : start]
+            if re.search(r"/\s*$", prefix):
+                continue
+            if re.search(r"\bPER\s+$", raw[max(0, start - 6) : start], re.IGNORECASE):
+                continue
+            try:
+                n = int(match.group(1) or match.group(2) or 0)
+            except Exception:
+                continue
+            if n >= 1:
+                last = n
+        return last
+
+    def _attach_signal_lots(self, data: dict, message) -> dict:
+        """Copy a stated lot count onto this entry signal only."""
+        text, parent_text, _is_reply, child_text = self._coerce_message_parts(message)
+        lots = (
+            self._extract_signal_lots(child_text)
+            or self._extract_signal_lots(parent_text)
+            or self._extract_signal_lots(text)
+        )
+        if lots <= 0:
+            return data
+        if data.get("spread") and isinstance(data.get("legs"), list):
+            data["signal_lots"] = lots
+            for leg in data["legs"]:
+                if isinstance(leg, dict):
+                    leg["signal_lots"] = lots
+            logger.info(f"[STAGE 2] Signal lots override: {lots}")
+            return data
+        action = str(data.get("action") or "").upper()
+        if action in ("BUY", "SELL", "EXTEND_RANGE"):
+            data["signal_lots"] = lots
+            logger.info(f"[STAGE 2] Signal lots override: {lots}")
+        return data
+

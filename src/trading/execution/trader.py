@@ -7372,6 +7372,14 @@ class Trader:
         return int(Config.STOCK_MIN_LOTS), int(Config.STOCK_MAX_LOTS)
 
     @staticmethod
+    def _signal_lots_from_trade(trade_data: dict) -> int:
+        try:
+            n = int(float(trade_data.get("signal_lots") or 0))
+        except Exception:
+            return 0
+        return n if n >= 1 else 0
+
+    @staticmethod
     def _is_buy_entry_trade(trade_data: dict) -> bool:
         return str(trade_data.get("action") or "").upper().strip() == "BUY"
 
@@ -7477,6 +7485,7 @@ class Trader:
     def _compute_order_quantity(self, trade_data: dict, instrument: dict | None = None) -> int:
         """
         quantity = lot_size * (INDEX_ORDER_LOTS_COUNT or STOCK_ORDER_LOTS_COUNT).
+        A stated signal_lots count wins for that trade only.
         Falls back to trade_data.quantity, then Config.ORDER_QUANTITY.
         """
         explicit = trade_data.get("quantity")
@@ -7488,7 +7497,26 @@ class Trader:
             pass
 
         lot_size = self._extract_lot_size(instrument)
+        if not lot_size:
+            try:
+                stored_lot = int(float(trade_data.get("lot_size") or 0))
+            except Exception:
+                stored_lot = 0
+            if stored_lot > 0:
+                lot_size = stored_lot
         if lot_size:
+            signal_lots = self._signal_lots_from_trade(trade_data)
+            if signal_lots > 0:
+                _min_lots, max_lots = self._segment_lots_caps(trade_data)
+                used_lots = min(signal_lots, max(1, int(max_lots)))
+                if used_lots != signal_lots:
+                    logger.warning(
+                        f"[STAGE 4] Signal lots {signal_lots} exceeds max {max_lots}; "
+                        f"using {used_lots} lots for this trade."
+                    )
+                trade_data["sizing_mode_used"] = "signal"
+                trade_data["signal_lots_used"] = used_lots
+                return int(lot_size) * int(used_lots)
             is_index = self._is_index_option_trade(trade_data)
             force_fixed = str(trade_data.get("size_override_mode") or "").upper().strip() == "FIXED"
             sizing_mode = (
@@ -8666,6 +8694,9 @@ class Trader:
         """Human-readable sizing summary for logs and operator alerts."""
         mode = str(trade_data.get("sizing_mode_used") or "").upper() or "FIXED"
         override_reason = str(trade_data.get("size_override_reason") or "").strip()
+        signal_lots = int(trade_data.get("signal_lots_used") or trade_data.get("signal_lots") or 0)
+        if mode == "SIGNAL" and signal_lots > 0 and not override_reason:
+            override_reason = f"LOTS {signal_lots}"
         lot_size = int(trade_data.get("lot_size") or 0)
         lots_text = "n/a"
         if lot_size > 0 and qty > 0:

@@ -1702,10 +1702,11 @@ class BotListener:
             symbol_summary = ", ".join(f"{l.action} {l.trading_symbol}" for l in signal.legs)
             logger.info(f"[STAGE 2] Signal: SPREAD ({len(signal.legs)} legs) {symbol_summary}")
         else:
+            lots_note = f" | lots={int(signal.signal_lots)}" if int(getattr(signal, "signal_lots", 0) or 0) > 0 else ""
             logger.info(
                 f"[STAGE 2] Signal: action={signal.action} | symbol={signal.trading_symbol} "
                 f"| range={signal.buy_range_min}-{signal.buy_range_max} "
-                f"| sl={signal.stop_loss} | tgt={signal.target}"
+                f"| sl={signal.stop_loss} | tgt={signal.target}{lots_note}"
             )
 
         # --- Stage 3: Multi-account fan-out ---

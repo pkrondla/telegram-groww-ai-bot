@@ -103,6 +103,8 @@ class Trader:
         self._instrument_cache_lock = threading.Lock()
         self._file_lock = threading.Lock()
         self._pending_lock = threading.Lock()
+        self._pending_epoch = 0
+        self._closed_entry_order_ids: set[str] = set()
         self._slice_locks_guard = threading.Lock()
         self._slice_locks: dict[str, threading.Lock] = {}
         self._signal_channel = threading.local()
@@ -313,7 +315,25 @@ class Trader:
             and (time.monotonic() - self._egress_verified_mono) < 60
         ):
             return True
-        ok, observed, error = verify_account_egress(self.source_ip, self.static_ip)
+        ok, observed, error = False, "", ""
+        for attempt in range(3):
+            ok, observed, error = verify_account_egress(self.source_ip, self.static_ip)
+            if ok:
+                break
+            err_text = str(error or "").lower()
+            transient = any(
+                token in err_text
+                for token in ("10049", "cannot assign requested address", "timed out", "temporarily")
+            )
+            if not transient or attempt >= 2:
+                break
+            logger.warning(
+                "Groww egress check retry %s for account %s: %s",
+                attempt + 1,
+                self.account_id,
+                error,
+            )
+            time.sleep(1.0)
         self._egress_ok = bool(ok)
         if not ok:
             self._egress_verified_mono = None
@@ -1095,6 +1115,16 @@ class Trader:
         lot_size = int(self._num_or(rec.get("lot_size"), 0))
         if lot_size <= 0:
             lot_size = max(1, exit_qty_i or entry_qty or 1)
+        closed_ids = []
+        for raw_id in list(rec.get("entry_order_ids") or []):
+            sid = str(raw_id or "").strip()
+            if sid and sid not in closed_ids:
+                closed_ids.append(sid)
+        prior_entry_id = str(rec.get("entry_order_id") or "").strip()
+        if prior_entry_id and prior_entry_id not in closed_ids:
+            closed_ids.append(prior_entry_id)
+        if closed_ids:
+            self._closed_entry_order_ids.update(closed_ids)
         group_id = str(rec.get("spread_group_id") or "")
         is_spread_leg = bool(group_id)
 
@@ -3460,6 +3490,13 @@ class Trader:
             f"[RECONCILE] Removing stale local trade {symbol} "
             f"(owned={owned}, broker_{product}={broker_qty})."
         )
+        try:
+            channel_id = int(nrec.get("signal_channel_id") or 0)
+            self.cancel_pending_entries_for_symbol(
+                broker_symbol(symbol), reason="RECONCILE_FLAT", channel_id=channel_id
+            )
+        except Exception as e:
+            logger.warning(f"[RECONCILE] Pending cancel after flat failed for {symbol}: {e}")
 
     def maintain_active_trades(self, *, include_rearm: bool = True) -> dict:
         """
@@ -3572,6 +3609,13 @@ class Trader:
             for symbol, nrec, _owned in open_slices:
                 updated[symbol] = nrec
         self._commit_reconciled_book(local, updated)
+
+        try:
+            notes = self._retry_unprotected_open_trades()
+            for note in notes:
+                stats.setdefault("alerts", []).append(note)
+        except Exception as e:
+            logger.warning(f"[RECONCILE] Unprotected-trade retry failed: {e}")
 
         if not (include_rearm and Config.AUTO_REARM_PROTECTION):
             return stats
@@ -3988,13 +4032,12 @@ class Trader:
         return book_key(channel, text)
 
     def has_pending_slice(self, channel_id: int, symbol: str) -> bool:
-        broker = broker_symbol(symbol)
         cid = int(channel_id or 0)
         for item in self._load_pending():
             if not isinstance(item, dict):
                 continue
             item_symbol = broker_symbol(item.get("trading_symbol") or (item.get("trade_data") or {}).get("trading_symbol") or "")
-            if item_symbol != broker:
+            if not self._same_channel_contract(item_symbol, symbol):
                 continue
             try:
                 item_channel = int(item.get("signal_channel_id") or (item.get("trade_data") or {}).get("signal_channel_id") or 0)
@@ -4004,18 +4047,137 @@ class Trader:
                 return True
         return False
 
+    def _same_channel_contract(self, left: str, right: str) -> bool:
+        """True when two Groww tokens are the same channel contract.
+
+        Monthly and current-month weekly tokens of the same index/strike/type
+        are treated as one contract so a monthly parse cannot bypass a weekly
+        open/pending duplicate check.
+        """
+        a = broker_symbol(left).upper().strip()
+        b = broker_symbol(right).upper().strip()
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        pa = self._parse_option_symbol_parts(a)
+        pb = self._parse_option_symbol_parts(b)
+        if not pa or not pb:
+            return False
+        if str(pa.get("underlying") or "") != str(pb.get("underlying") or ""):
+            return False
+        if str(pa.get("strike") or "") != str(pb.get("strike") or ""):
+            return False
+        if str(pa.get("option_type") or "") != str(pb.get("option_type") or ""):
+            return False
+        if str(pa.get("underlying") or "") not in self.INDEX_UNDERLYINGS:
+            return False
+        if str(pa.get("yy") or "") != str(pb.get("yy") or ""):
+            return False
+        if int(pa.get("month_num") or 0) != int(pb.get("month_num") or 0):
+            return False
+        day_a = pa.get("day")
+        day_b = pb.get("day")
+        if day_a and day_b:
+            return int(day_a) == int(day_b)
+        return True
+
+    def _entry_order_already_closed(self, entry_order_id: str) -> bool:
+        oid = str(entry_order_id or "").strip()
+        return bool(oid) and oid in self._closed_entry_order_ids
+
+    def _pending_entry_already_filled(self, item: dict, symbol: str) -> bool:
+        if not isinstance(item, dict):
+            return False
+        if str(item.get("status") or "").upper() in ("FILLED_UNPROTECTED", "FILLED", "DONE"):
+            return True
+        oid = str(item.get("entry_order_id") or item.get("groww_order_id") or "").strip()
+        if oid and self._entry_order_already_closed(oid):
+            return True
+        rec = self._get_active_trade_record(symbol) or {}
+        if not rec:
+            return False
+        remaining = int(self._owned_remaining_qty(rec) or 0)
+        if remaining <= 0:
+            return False
+        known = {str(x or "").strip() for x in list(rec.get("entry_order_ids") or [])}
+        known.add(str(rec.get("entry_order_id") or "").strip())
+        if oid and oid in known:
+            return True
+        channel = int(item.get("signal_channel_id") or (item.get("trade_data") or {}).get("signal_channel_id") or 0)
+        return self.has_open_slice(channel, symbol)
+
+    def _retry_protection_for_symbol(self, symbol: str, trade_data: dict | None = None) -> str:
+        rec = self._get_active_trade_record(symbol) or {}
+        if not rec:
+            return f"ℹ️ {symbol}: fill already recorded; no local trade to protect."
+        oco_ids = self._oco_ids_from_record(rec)
+        if oco_ids:
+            return f"ℹ️ {symbol}: entry already filled and OCO is attached."
+        td = dict(trade_data or {})
+        if float(self._num_or(td.get("stop_loss"), rec.get("stop_loss")) or 0) <= 0:
+            return f"ℹ️ {symbol}: entry already filled; SL is 0 so OCO is not required."
+        if not self.client:
+            return f"⚠️ {symbol}: entry filled but Groww client is unavailable for OCO retry."
+        pos, pos_qty = self._get_open_position_for_symbol(symbol, product=self._record_product(rec))
+        if pos_qty <= 0:
+            return f"ℹ️ {symbol}: entry fill is closed on broker; skipped OCO retry."
+        try:
+            repaired, alert = self._rearm_oco_for_open_position(symbol, rec, pos or {}, force=True)
+        except Exception as e:
+            logger.warning(f"[STAGE 4] OCO retry failed for {symbol}: {e}")
+            return f"⚠️ {symbol}: entry filled, OCO retry failed ({e}). Position is unprotected."
+        if repaired:
+            return f"🛡️ {symbol}: entry already filled; OCO re-armed."
+        return f"⚠️ {symbol}: entry filled, OCO still missing. {alert or 'Retry REARM.'}"
+
+    def _retry_unprotected_open_trades(self) -> list[str]:
+        notes: list[str] = []
+        if self.client is None or not self.place_entry_orders:
+            return notes
+        for symbol, raw in list((self._load_active_trades() or {}).items()):
+            rec = self._normalize_active_trade_record(raw)
+            if self._owned_remaining_qty(rec) <= 0:
+                continue
+            if self._oco_ids_from_record(rec):
+                continue
+            sl = float(self._num_or(rec.get("sl_true"), rec.get("stop_loss")) or 0)
+            tgt = float(self._num_or(rec.get("target"), 0) or 0)
+            if sl <= 0 or tgt <= 0:
+                continue
+            broker = broker_symbol(symbol)
+            pos, pos_qty = self._get_open_position_for_symbol(broker, product=self._record_product(rec))
+            if pos_qty <= 0:
+                continue
+            note = self._retry_protection_for_symbol(
+                broker,
+                {
+                    "stop_loss": sl,
+                    "target": tgt,
+                    "targets": rec.get("signal_targets") or [tgt],
+                    "quantity": self._owned_remaining_qty(rec),
+                    "action": "BUY",
+                },
+            )
+            if note:
+                notes.append(note)
+                logger.warning(f"[STAGE 4] Unprotected open trade retry: {note}")
+        return notes
+
     @staticmethod
     def _is_breakout_entry(trade_data: dict | None) -> bool:
         data = trade_data or {}
         style = str(data.get("entry_style") or "").upper().strip()
         if style == "BREAKOUT":
             return True
-        if style == "RANGE":
-            return False
         blob = " ".join(
             str(data.get(key) or "")
             for key in ("raw_child_text", "raw_parent_text", "source_text")
         )
+        if re.search(r"\bWAIT(?:ING)?\s+FOR\s+(?:THE\s+)?TRIGGER\b", blob, re.IGNORECASE):
+            return True
+        if style == "RANGE":
+            return False
         if re.search(
             r"\b\d+(?:\.\d+)?\s*(?:[-–—/]|TO)\s*\d+(?:\.\d+)?\s+RANGE\b",
             blob,
@@ -4173,6 +4335,20 @@ class Trader:
             return w_ex, w_sym, w_seg, float(w_ltp)
         return exchange, found_symbol, segment, ltp
 
+    def _cancel_pending_limit_order(self, item: dict, reason: str = "") -> None:
+        if not isinstance(item, dict) or item.get("kind") != "limit_single":
+            return
+        if not (self.place_entry_orders and self.client):
+            return
+        oid = item.get("groww_order_id")
+        seg = item.get("segment")
+        if not (oid and seg):
+            return
+        try:
+            self.client.cancel_order(groww_order_id=oid, segment=seg)
+        except Exception as ce:
+            logger.debug(f"Cancel pending limit on {reason or 'clear'}: {ce}")
+
     def cancel_pending_entries_for_symbol(
         self,
         symbol: str,
@@ -4183,11 +4359,10 @@ class Trader:
         want = broker_symbol(symbol).upper().strip()
         want_parts = self._parse_option_symbol_parts(want) if want else None
         notes: list[str] = []
-        kept: list[dict] = []
+        cancelled_ids: set[str] = set()
         want_channel = int(channel_id or 0)
-        for item in self._load_pending():
-            if not isinstance(item, dict):
-                continue
+        snapshot = [item for item in self._load_pending() if isinstance(item, dict)]
+        for item in snapshot:
             if want_channel:
                 try:
                     item_channel = int(
@@ -4198,36 +4373,39 @@ class Trader:
                 except (TypeError, ValueError):
                     item_channel = 0
                 if item_channel not in (0, want_channel):
-                    kept.append(item)
                     continue
             psym = broker_symbol(self._pending_item_display_symbol(item) or "").upper()
-            matched = bool(want) and (psym == want or (want_parts and self._parse_option_symbol_parts(psym) and (
-                str((self._parse_option_symbol_parts(psym) or {}).get("underlying") or "")
-                == str(want_parts.get("underlying") or "")
-                and str((self._parse_option_symbol_parts(psym) or {}).get("strike") or "")
-                == str(want_parts.get("strike") or "")
-                and str((self._parse_option_symbol_parts(psym) or {}).get("option_type") or "")
-                == str(want_parts.get("option_type") or "")
-            )))
+            matched = bool(want) and (
+                self._same_channel_contract(psym, want)
+                or (want_parts and self._parse_option_symbol_parts(psym) and (
+                    str((self._parse_option_symbol_parts(psym) or {}).get("underlying") or "")
+                    == str(want_parts.get("underlying") or "")
+                    and str((self._parse_option_symbol_parts(psym) or {}).get("strike") or "")
+                    == str(want_parts.get("strike") or "")
+                    and str((self._parse_option_symbol_parts(psym) or {}).get("option_type") or "")
+                    == str(want_parts.get("option_type") or "")
+                ))
+            )
             if not matched:
-                kept.append(item)
                 continue
-            if item.get("kind") == "limit_single" and self.place_entry_orders and self.client:
-                oid = item.get("groww_order_id")
-                seg = item.get("segment")
-                if oid and seg:
-                    try:
-                        self.client.cancel_order(groww_order_id=oid, segment=seg)
-                    except Exception as ce:
-                        logger.debug(f"Cancel pending limit on {reason or 'T1'}: {ce}")
+            self._cancel_pending_limit_order(item, reason=reason or "T1")
+            kid = str(item.get("id") or "")
+            if kid:
+                cancelled_ids.add(kid)
             label = psym or want or "pending entry"
             notes.append(
                 f"⌛ Cancelled pending entry for {label}"
                 + (f" ({reason})." if reason else ".")
             )
             logger.info(f"[PENDING] Cancelled {label} reason={reason or 'T1/RECONCILE'}")
-        if notes:
-            self._save_pending(kept)
+        if cancelled_ids:
+            with self._pending_lock:
+                current = self._load_pending()
+                kept = [
+                    item for item in current
+                    if not (isinstance(item, dict) and str(item.get("id") or "") in cancelled_ids)
+                ]
+                self._save_pending(kept)
         return notes
 
     def _lookup_key(self, symbol: str, trades: dict | None = None) -> str | None:
@@ -4241,7 +4419,7 @@ class Trader:
             if key in book:
                 return key
         broker = broker_symbol(text)
-        matches = [key for key in book if broker_symbol(key) == broker]
+        matches = [key for key in book if self._same_channel_contract(key, broker)]
         if channel:
             channel_matches = [
                 key for key in matches
@@ -4264,7 +4442,7 @@ class Trader:
             return True
         broker = broker_symbol(symbol)
         for existing, raw in trades.items():
-            if broker_symbol(existing) != broker:
+            if not self._same_channel_contract(existing, broker):
                 continue
             if is_book_key(existing) and channel_id_of(existing) in (0, int(channel_id or 0)):
                 return True
@@ -4684,9 +4862,15 @@ class Trader:
         trades = self._load_active_trades()
         key = self._lookup_key(symbol, trades) or self._storage_key_for_new(symbol)
         current = self._normalize_active_trade_record(trades.get(key))
+        incoming_entry_id = str(entry_order_id or "").strip()
+        existing_remaining = int(current.get("remaining_qty") or current.get("entry_qty") or 0)
+        if incoming_entry_id and self._entry_order_already_closed(incoming_entry_id) and existing_remaining <= 0:
+            logger.warning(
+                f"[STAGE 4] Refusing to reopen closed entry {incoming_entry_id} for {broker_symbol(symbol)}."
+            )
+            return
         oid = str(order_id or "")
         current["smart_order_id"] = oid
-        incoming_entry_id = str(entry_order_id or "").strip()
         known_entry_ids = []
         for raw_id in list(current.get("entry_order_ids") or []):
             sid = str(raw_id or "").strip()
@@ -6782,10 +6966,15 @@ class Trader:
 
     def clear_pending_entries(self) -> int:
         """Clear pending entry queue and return number of removed items."""
-        items = self._load_pending()
-        removed = len(items)
-        self._save_pending([])
-        return removed
+        with self._pending_lock:
+            items = self._load_pending()
+            removed = len(items)
+            for item in items:
+                if isinstance(item, dict):
+                    self._cancel_pending_limit_order(item, reason="CLEAR PENDING")
+            self._pending_epoch = int(self._pending_epoch or 0) + 1
+            self._save_pending([])
+            return removed
 
     @staticmethod
     def _index_monthly_alpha_variant(symbol: str) -> str | None:
@@ -7552,25 +7741,44 @@ class Trader:
     def _fetch_ltp(self, exchange: str, trading_symbol: str, segment: str) -> float:
         if self.client is None:
             return 0.0
-        cache_key = (str(exchange or ""), str(trading_symbol or ""), str(segment or ""))
-        now = time.time()
-        with _LTP_CACHE_LOCK:
-            cached = _LTP_CACHE.get(cache_key)
-            if cached and cached[0] > 0 and (now - cached[1]) <= _LTP_CACHE_TTL_SEC:
-                return float(cached[0])
-        try:
-            ltp_res = self.client.get_ltp(
-                exchange_trading_symbols=f"{exchange}_{trading_symbol}", segment=segment
-            )
-            v = ltp_res.get(f"{exchange}_{trading_symbol}", ltp_res.get("ltp", 0))
-            price = float(v) if v else 0.0
-            if price > 0:
-                with _LTP_CACHE_LOCK:
-                    _LTP_CACHE[cache_key] = (price, time.time())
-            return price
-        except Exception as e:
-            logger.warning(f"get_ltp failed for {exchange}_{trading_symbol} ({segment}): {e}")
-            return 0.0
+        exchanges = self._quote_exchanges_for_symbol(exchange, trading_symbol)
+        last_error = None
+        for quote_ex in exchanges:
+            cache_key = (str(quote_ex or ""), str(trading_symbol or ""), str(segment or ""))
+            now = time.time()
+            with _LTP_CACHE_LOCK:
+                cached = _LTP_CACHE.get(cache_key)
+                if cached and cached[0] > 0 and (now - cached[1]) <= _LTP_CACHE_TTL_SEC:
+                    return float(cached[0])
+            try:
+                ltp_res = self.client.get_ltp(
+                    exchange_trading_symbols=f"{quote_ex}_{trading_symbol}", segment=segment
+                )
+                v = ltp_res.get(f"{quote_ex}_{trading_symbol}", ltp_res.get("ltp", 0))
+                price = float(v) if v else 0.0
+                if price > 0:
+                    with _LTP_CACHE_LOCK:
+                        _LTP_CACHE[cache_key] = (price, time.time())
+                    return price
+            except Exception as e:
+                last_error = e
+                logger.warning(f"get_ltp failed for {quote_ex}_{trading_symbol} ({segment}): {e}")
+        if last_error is None:
+            logger.warning(f"get_ltp returned 0 for {trading_symbol} ({segment})")
+        return 0.0
+
+    def _quote_exchanges_for_symbol(self, exchange: str, trading_symbol: str) -> list[str]:
+        parsed = self._parse_option_symbol_parts(trading_symbol) or {}
+        underlying = str(parsed.get("underlying") or "").upper()
+        ordered: list[str] = []
+        if underlying in ("SENSEX", "BANKEX"):
+            ordered.extend(["BSE", "BFO"])
+        raw = str(exchange or "").upper().strip()
+        if raw and raw not in ordered:
+            ordered.append(raw)
+        if not ordered:
+            ordered.append("NSE")
+        return ordered
 
     def _ltp_suffix_for_symbol(self, symbol: str) -> str:
         """Best-effort LTP suffix for order-related user alerts."""
@@ -7579,7 +7787,9 @@ class Trader:
             return ""
         try:
             pos, _ = self._get_open_position_for_symbol(symbol)
-            exchange = str((pos or {}).get("exchange") or "NSE")
+            exchange = str((pos or {}).get("exchange") or "")
+            if not exchange:
+                exchange = self._quote_exchanges_for_symbol("", symbol)[0]
             segment = str((pos or {}).get("segment") or self.SMART_SEGMENT)
             ltp = self._fetch_ltp(exchange, symbol, segment)
             if ltp > 0:
@@ -7702,6 +7912,37 @@ class Trader:
 
     def _order_status_bad_terminal(self, resp: dict) -> bool:
         return self._walk_order_status(resp) == "bad"
+
+    def _attach_oco_after_buy_safe(
+        self,
+        trade_data: dict,
+        exchange: str,
+        symbol: str,
+        segment: str,
+        product_type: str = "NRML",
+        *,
+        entry_order_id: str | None = None,
+        entry_avg_price: float | None = None,
+    ) -> str | None:
+        try:
+            return self._attach_oco_after_buy(
+                trade_data,
+                exchange,
+                symbol,
+                segment,
+                product_type,
+                entry_order_id=entry_order_id,
+                entry_avg_price=entry_avg_price,
+            )
+        except Exception as e:
+            logger.warning(
+                f"[STAGE 4] OCO attach failed after fill for {symbol}: {e}. "
+                "Entry stays filled; protection will retry without a new buy."
+            )
+            retry = self._retry_protection_for_symbol(symbol, trade_data)
+            if retry.startswith("🛡️"):
+                return retry
+            return None
 
     def _attach_oco_after_buy(
         self,
@@ -8016,6 +8257,14 @@ class Trader:
                 f"reason={diag.get('reason', 'n/a')}."
             )
         trade_data["quantity"] = int(quantity)
+        channel_id = int(trade_data.get("signal_channel_id") or self.current_signal_channel() or 0)
+        if action == "BUY" and self.has_open_slice(channel_id, symbol):
+            rec = self._get_active_trade_record(symbol) or {}
+            if self._owned_remaining_qty(rec) > 0:
+                logger.warning(
+                    f"[STAGE 4] Refusing second MARKET buy for {symbol}: channel {channel_id} already open."
+                )
+                return self._retry_protection_for_symbol(symbol, trade_data)
         entry_response = self.client.place_order(
             validity="DAY",
             exchange=exchange,
@@ -8065,7 +8314,7 @@ class Trader:
             )
         except Exception as e:
             logger.warning(f"[STAGE 4] Failed to persist entry-only active trade for {symbol}: {e}")
-        oco_line = self._attach_oco_after_buy(
+        oco_line = self._attach_oco_after_buy_safe(
             trade_data,
             exchange,
             symbol,
@@ -8117,6 +8366,16 @@ class Trader:
             return f"🧪 [DRY RUN] Limit would have filled for {symbol} @ ~{ltp}. (No OCO / entry writes.)"
 
         if action == "BUY":
+            if self._entry_order_already_closed(entry_order_id):
+                logger.warning(
+                    f"[STAGE 4] Limit fill {entry_order_id} for {symbol} is already closed; not reopening."
+                )
+                return f"ℹ️ LIMIT fill for {symbol} already closed; skipped local reopen."
+            rec_now = self._get_active_trade_record(symbol) or {}
+            known_ids = {str(x or "").strip() for x in list(rec_now.get("entry_order_ids") or [])}
+            known_ids.add(str(rec_now.get("entry_order_id") or "").strip())
+            if rec_now and self._owned_remaining_qty(rec_now) > 0 and str(entry_order_id or "").strip() in known_ids:
+                return self._retry_protection_for_symbol(symbol, trade_data)
             fill = self._fetch_order_fill(
                 segment=segment,
                 groww_order_id=entry_order_id,
@@ -8146,7 +8405,7 @@ class Trader:
                 )
             except Exception as e:
                 logger.warning(f"[STAGE 4] Failed to persist limit entry-only active trade for {symbol}: {e}")
-            oco_line = self._attach_oco_after_buy(
+            oco_line = self._attach_oco_after_buy_safe(
                 trade_data,
                 exchange,
                 symbol,
@@ -8285,8 +8544,13 @@ class Trader:
         Poll queued entries; execute when LTP enters range. Returns admin-facing messages.
         """
         out = []
+        start_epoch = int(self._pending_epoch or 0)
         items = self._load_pending()
         if not items:
+            try:
+                out.extend(self._retry_unprotected_open_trades())
+            except Exception as e:
+                logger.warning(f"[STAGE 4] Unprotected-trade retry failed: {e}")
             return out
         now = time.time()
         kept = []
@@ -8362,6 +8626,8 @@ class Trader:
                         kept.append(p)
                         continue
                     if self._order_status_filled(st):
+                        p["status"] = "FILLED_UNPROTECTED"
+                        p["entry_order_id"] = str(oid)
                         msg = self._after_limit_order_filled(td, ex, sym, seg, entry_order_id=str(oid))
                         out.append(msg)
                     elif self._order_status_bad_terminal(st):
@@ -8383,6 +8649,9 @@ class Trader:
                         logger.info(f"[PENDING] {skip_reason}")
                         out.append(skip_reason)
                         continue
+                    if self._pending_entry_already_filled(p, str(sym)):
+                        out.append(self._retry_protection_for_symbol(str(sym), td))
+                        continue
                     if ltp and self._ltp_ready_for_entry(td, ltp):
                         if self._is_breakout_entry(td):
                             t1 = self._first_target_price(td)
@@ -8390,6 +8659,7 @@ class Trader:
                                 f"[PENDING] {sym}: triggered, LTP={ltp} < T1={t1} — entering."
                             )
                         msg = self._finalize_option_order(td, ex, sym, seg, ltp=ltp)
+                        p["status"] = "FILLED_UNPROTECTED"
                         out.append(f"✅ Queued entry filled: {msg}")
                     elif not ltp:
                         logger.warning(
@@ -8418,6 +8688,13 @@ class Trader:
                         kept.append(p)
                         continue
                     ltp = self._fetch_ltp(ex, sym, seg)
+                    if self._pending_entry_already_filled(p, str(sym)):
+                        out.append(self._retry_protection_for_symbol(str(sym), leg))
+                        idx += 1
+                        if idx < len(legs):
+                            p["leg_index"] = idx
+                            kept.append(p)
+                        continue
                     if ltp and self._ltp_in_range(leg, ltp):
                         msg = self._finalize_option_order(leg, ex, sym, seg, ltp=ltp)
                         out.append(f"✅ Spread leg {idx + 1}/{len(legs)} (queued): {msg}")
@@ -8437,16 +8714,43 @@ class Trader:
                 else:
                     kept.append(p)
             except Exception as e:
+                psym = self._pending_item_display_symbol(p) or "pending entry"
+                if self._pending_entry_already_filled(p, str(psym)):
+                    logger.warning(
+                        f"Pending protection error after fill for {psym}: {e}. "
+                        "Dropping queued entry so the fill is not retried."
+                    )
+                    out.append(
+                        f"⚠️ {psym}: fill already recorded; queued entry dropped after protection error ({e})."
+                    )
+                    continue
                 logger.error(f"Pending queue item error: {e}")
                 kept.append(p)
+        try:
+            out.extend(self._retry_unprotected_open_trades())
+        except Exception as e:
+            logger.warning(f"[STAGE 4] Unprotected-trade retry failed: {e}")
         with self._pending_lock:
             current = self._load_pending()
             started_ids = {str(item.get("id")) for item in items if isinstance(item, dict) and item.get("id")}
+            if int(self._pending_epoch or 0) != start_epoch:
+                # CLEAR PENDING ran during this poll. Do not resurrect started items.
+                self._save_pending(current)
+                return out
+            current_ids = {
+                str(item.get("id"))
+                for item in current
+                if isinstance(item, dict) and item.get("id")
+            }
+            kept_still = [
+                item for item in kept
+                if isinstance(item, dict) and str(item.get("id") or "") in current_ids
+            ]
             newcomers = [
                 item for item in current
                 if isinstance(item, dict) and item.get("id") and str(item.get("id")) not in started_ids
             ]
-            self._save_pending(kept + newcomers)
+            self._save_pending(kept_still + newcomers)
         return out
 
     def _queue_single(
@@ -8835,6 +9139,20 @@ class Trader:
         exchange, found_symbol, segment, ltp = self._maybe_correct_index_series_from_ltp(
             trade_data, exchange, found_symbol, segment, float(ltp or 0.0)
         )
+        trade_data["stock"] = found_symbol
+        trade_data["trading_symbol"] = found_symbol
+        channel_id = int(trade_data.get("signal_channel_id") or self.current_signal_channel() or 0)
+        if action == "BUY" and (
+            self.has_open_slice(channel_id, found_symbol) or self.has_pending_slice(channel_id, found_symbol)
+        ):
+            logger.info(
+                f"[STAGE 4] DUPLICATE after series resolve: {found_symbol} already open or pending "
+                f"on channel {channel_id}."
+            )
+            return (
+                f"⚠️ DUPLICATE: {found_symbol} already has an open or pending position on channel {channel_id}. "
+                "Signal ignored."
+            )
         low, high = trade_data.get("entry_range", [0, 0])
         logger.info(f"[STAGE 4] LTP={ltp} | entry_range={low}-{high}")
 
@@ -8921,6 +9239,32 @@ class Trader:
 
         if not self._ltp_in_range(trade_data, ltp):
             logger.info(f"[STAGE 4] LTP {ltp} outside range {low}-{high} — checking queue/limit config.")
+            limit_px = float(self._limit_price_for_single_entry(trade_data) or 0)
+            wait_blob = " ".join(
+                str(trade_data.get(key) or "")
+                for key in ("raw_child_text", "raw_parent_text", "source_text")
+            )
+            if (
+                action == "BUY"
+                and float(ltp or 0) > 0
+                and limit_px > float(ltp)
+                and (
+                    self._is_breakout_entry(trade_data)
+                    or re.search(r"\bWAIT(?:ING)?\s+FOR\s+(?:THE\s+)?TRIGGER\b", wait_blob, re.IGNORECASE)
+                )
+            ):
+                trade_data["entry_style"] = "BREAKOUT"
+                logger.info(
+                    f"[STAGE 4] BUY {found_symbol}: limit {limit_px} is above LTP {ltp}; "
+                    "queueing trigger instead of a marketable limit."
+                )
+                if Config.ENTRY_QUEUE_ENABLED:
+                    return self._queue_single(
+                        trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
+                    )
+                return (
+                    f"⏳ SKIP: BUY {found_symbol} @ {ltp} is below trigger {limit_px}."
+                )
             if (
                 Config.ENTRY_SINGLE_LIMIT_ORDER
                 and not trade_data.get("spread_leg")
@@ -8929,6 +9273,31 @@ class Trader:
                 return self._place_limit_and_queue(
                     trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
                 )
+            if (
+                action == "BUY"
+                and float(ltp or 0) > 0
+                and float(self._limit_price_for_single_entry(trade_data) or 0) > float(ltp)
+                and (
+                    self._is_breakout_entry(trade_data)
+                    or re.search(
+                        r"\bWAIT(?:ING)?\s+FOR\s+(?:THE\s+)?TRIGGER\b",
+                        " ".join(
+                            str(trade_data.get(key) or "")
+                            for key in ("raw_child_text", "raw_parent_text", "source_text")
+                        ),
+                        re.IGNORECASE,
+                    )
+                )
+            ):
+                trade_data["entry_style"] = "BREAKOUT"
+                logger.info(
+                    f"[STAGE 4] BUY {found_symbol}: limit {self._limit_price_for_single_entry(trade_data)} "
+                    f"is above LTP {ltp}; queueing trigger instead of a marketable limit."
+                )
+                if Config.ENTRY_QUEUE_ENABLED:
+                    return self._queue_single(
+                        trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
+                    )
             if Config.ENTRY_QUEUE_ENABLED:
                 return self._queue_single(
                     trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
@@ -9080,6 +9449,11 @@ class Trader:
                             exit_qty=int(self._num_or(rec0.get("entry_qty"), 0)),
                         )
                         self._remove_active_trade(symbol)
+                        self.cancel_pending_entries_for_symbol(
+                            symbol,
+                            reason="EXIT_ALL",
+                            channel_id=int(rec0.get("signal_channel_id") or 0),
+                        )
                         logger.info(f"[STAGE 4] DRY RUN book: EXIT_ALL {symbol} — cleared local book only.")
                         return (
                             f"🧪 [DRY RUN] EXIT_ALL for {symbol}: removed from local active book "
@@ -9187,6 +9561,11 @@ class Trader:
                             ),
                         )
                         self._remove_active_trade(symbol)
+                        self.cancel_pending_entries_for_symbol(
+                            symbol,
+                            reason="EXIT_ALL",
+                            channel_id=int(rec_before.get("signal_channel_id") or 0),
+                        )
                         leftover_note = ""
                         if abs(int(broker_qty or 0)) > 0 and owned_before <= 0:
                             leftover_note = (
@@ -9273,6 +9652,11 @@ class Trader:
                         exit_price=float(fill.get("avg_price") or 0.0),
                         exit_qty=int(filled or flat_qty),
                         close_order_id=exit_order_id,
+                    )
+                    self.cancel_pending_entries_for_symbol(
+                        symbol,
+                        reason="EXIT_ALL",
+                        channel_id=int(rec_before.get("signal_channel_id") or 0),
                     )
                     leftover = abs(int(qty_after or 0))
                     leftover_note = (

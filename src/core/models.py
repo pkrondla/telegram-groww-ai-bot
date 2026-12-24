@@ -221,4 +221,6 @@ class TradeSignal:
             "signal_channel_id": int(self.signal_channel_id or 0),
             "entry_style": str(self.entry_style or "").upper(),
             "trail_policy": bool(self.trail_policy),
+            "raw_child_text": str(self.raw_child_text or ""),
+            "raw_parent_text": str(self.raw_parent_text or ""),
         }

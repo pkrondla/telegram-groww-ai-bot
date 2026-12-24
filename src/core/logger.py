@@ -60,7 +60,10 @@ class TelegramErrorAlertHandler(logging.Handler):
             msg = redact_secrets(self.format(record))
             fp = f"{record.levelname}|{record.name}|{record.msg}"
             now = time.time()
-            if fp == self._last_fingerprint and (now - self._last_sent_at) < self._cooldown_sec:
+            cooldown = self._cooldown_sec
+            if "Pending queue item error" in str(record.msg or ""):
+                cooldown = max(cooldown, 120)
+            if fp == self._last_fingerprint and (now - self._last_sent_at) < cooldown:
                 return
             self._last_fingerprint = fp
             self._last_sent_at = now

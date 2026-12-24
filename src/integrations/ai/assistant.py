@@ -170,7 +170,11 @@ class Assistant:
         r"\b(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|"
         r"JANUARY|FEBRUARY|MARCH|APRIL|JUNE|JULY|AUGUST|SEPTEMBER|"
         r"OCTOBER|NOVEMBER|DECEMBER)\b"
-        r"|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b",
+        r"|\b(?:0?[1-9]|[12]\d|3[01])[/-](?:0?[1-9]|1[0-2])(?:[/-]\d{2,4})?\b",
+        re.IGNORECASE,
+    )
+    _TARGET_OR_SL_LINE_RE = re.compile(
+        r"\b(?:TARGETS?|TGT|SL|STOP\s*LOSS|SOURCE)\b",
         re.IGNORECASE,
     )
     # Volatility schedule early restore / re-arm true SL on broker (before LLM).
@@ -223,6 +227,11 @@ class Assistant:
         "T2 TO",
         "T1 CHANGED",
         "T2 CHANGED",
+        "KEEP TARGET",
+        "KEEP TGT",
+        "KEEP T1",
+        "KEEP T2",
+        "KEEP T3",
     )
     # Phrases that indicate an admin is extending the entry buy range, NOT updating SL.
     _RANGE_EXTEND_PHRASES = (
@@ -692,7 +701,13 @@ class Assistant:
 
     @classmethod
     def _message_states_expiry(cls, text: str) -> bool:
-        return bool(cls._EXPIRY_TOKEN_RE.search(str(text or "")))
+        lines = []
+        for line in str(text or "").replace("\r", "\n").split("\n"):
+            if cls._TARGET_OR_SL_LINE_RE.search(line):
+                continue
+            lines.append(line)
+        blob = "\n".join(lines)
+        return bool(cls._EXPIRY_TOKEN_RE.search(blob))
 
     @classmethod
     def _extract_reentry_price(cls, text: str) -> float | None:
@@ -783,6 +798,16 @@ class Assistant:
         Extract the new target price from target-update messages.
         Handles: "CHANGE T1 TO 7.45", "NEW TARGET 8", "UPDATE TGT TO 9.50", "T1 TO 7.45"
         """
+        m_keep = re.search(
+            r"\b(?:KEEP\s+)?(?:TARGET|TGT)\s*[123]?\s*[:\-]\s*(\d+(?:\.\d+)?)",
+            text,
+            re.IGNORECASE,
+        )
+        if m_keep:
+            try:
+                return float(m_keep.group(1))
+            except ValueError:
+                return None
         m = re.search(
             r"(?:CHANGE|UPDATE|NEW|REVISE[D]?|MODIFY|REVISED?)\s+"
             r"(?:T[123]|TGT|TARGET)\s*(?:TO|AT|=|:)?\s*(\d+(?:\.\d+)?)",
@@ -802,9 +827,27 @@ class Assistant:
         )
         if m3b:
             try:
-                return float(m3b.group(1))
+                px = float(m3b.group(1))
             except ValueError:
                 return None
+            # "TARGET 2 : 158" must not treat the ordinal 2 as the price.
+            if px in (1.0, 2.0, 3.0) and re.search(
+                r"\b(?:TARGET|TGT)\s*[123]\b", text, re.IGNORECASE
+            ):
+                later = re.search(
+                    r"\b(?:TARGET|TGT)\s*[123]\s*[:\-]?\s*(\d+(?:\.\d+)?)",
+                    text,
+                    re.IGNORECASE,
+                )
+                if later:
+                    try:
+                        later_px = float(later.group(1))
+                    except ValueError:
+                        later_px = 0.0
+                    if later_px > 5:
+                        return later_px
+                return None
+            return px
         # "T1 TO 7.45" / "T2 TO 8"
         m2 = re.search(r"\bT[123]\s+TO\s+(\d+(?:\.\d+)?)\b", text, re.IGNORECASE)
         if m2:
@@ -1491,7 +1534,35 @@ class Assistant:
             return True
         if cls._extract_stated_entry_range(raw):
             return False
+        if cls._has_wait_for_trigger(raw):
+            return True
         return bool(re.search(cls._SINGLE_ABOVE, raw, re.IGNORECASE))
+
+    @classmethod
+    def _has_wait_for_trigger(cls, text: str) -> bool:
+        return bool(
+            re.search(
+                r"\bWAIT(?:ING)?\s+FOR\s+(?:THE\s+)?TRIGGER\b",
+                str(text or ""),
+                re.IGNORECASE,
+            )
+        )
+
+    @classmethod
+    def _extract_plain_buy_price(cls, text: str) -> float | None:
+        raw = str(text or "")
+        match = re.search(
+            r"\bBUY\s+(\d+(?:\.\d+)?)(?!\s*(?:[-–—/]|TO)\s*\d)",
+            raw,
+            re.IGNORECASE,
+        )
+        if not match:
+            return None
+        try:
+            price = float(match.group(1))
+        except (TypeError, ValueError):
+            return None
+        return price if price > 0 else None
 
     @classmethod
     def _extract_breakout_trigger(cls, text: str) -> float | None:
@@ -1505,6 +1576,8 @@ class Assistant:
             re.IGNORECASE,
         )
         if not match:
+            if cls._has_wait_for_trigger(raw):
+                return cls._extract_plain_buy_price(raw)
             return None
         raw_price = match.group(1) or match.group(2)
         try:
@@ -1542,7 +1615,7 @@ class Assistant:
         trigger = self._extract_breakout_trigger(source_text)
         if not trigger:
             return data
-        if self._valid_entry_range(data):
+        if self._valid_entry_range(data) and not self._has_wait_for_trigger(source_text):
             return data
         data["entry_range"] = [float(trigger), float(trigger)]
         logger.info(
@@ -1628,7 +1701,11 @@ class Assistant:
         if action != "BUY":
             data["entry_style"] = str(data.get("entry_style") or "RANGE").upper() or "RANGE"
             return data
-        if self._is_buy_above_band_text(source_text) or self._is_breakout_entry_text(source_text):
+        if (
+            self._is_buy_above_band_text(source_text)
+            or self._is_breakout_entry_text(source_text)
+            or self._has_wait_for_trigger(source_text)
+        ):
             data["entry_style"] = "BREAKOUT"
             logger.info("[STAGE 2] Entry style: BREAKOUT (buy-above / breakout trigger).")
         elif self._extract_stated_entry_range(source_text):
@@ -2673,7 +2750,7 @@ Return is_trade: false for:
                 data,
                 "\n".join([str(text or ""), str(parent_text or ""), str(child_text or ""), str(tail or "")]),
             )
-            if str(data.get("action") or "").upper() in ("BUY", "UPDATE_TGT"):
+            if str(data.get("action") or "").upper() == "BUY":
                 # Preserve line boundaries so "TARGETS: ..." parsing does not
                 # bleed into the next appended message fragment (which can
                 # introduce strike values as fake extra targets).
@@ -2688,19 +2765,21 @@ Return is_trade: false for:
                 signal_targets = self._extract_signal_targets(ladder_source)
                 logger.info(f"[STAGE 2] Parsed ladder targets from message: {signal_targets}")
                 if len(signal_targets) >= 2:
-                    # Sanity-check: for UPDATE_TGT the first extracted value should be
-                    # a plausible option/futures price (> 5).  Ordinal indices like 1
-                    # or 2 that survived the HIT-line filter would produce nonsense.
-                    # Preserve the LLM target in that case and drop the bad ladder.
-                    if str(data.get("action") or "").upper() == "UPDATE_TGT" and float(signal_targets[0]) <= 5:
-                        logger.info(
-                            f"[STAGE 2] Ladder first value {signal_targets[0]} is implausibly small "
-                            f"for UPDATE_TGT — keeping LLM target ({data.get('target')}), skipping ladder."
-                        )
-                    else:
-                        data["targets"] = signal_targets[:3]
-                        data["target"] = float(signal_targets[0])
-                        logger.info(f"[STAGE 2] Applied multi-target ladder: {data['targets']}")
+                    data["targets"] = signal_targets[:3]
+                    data["target"] = float(signal_targets[0])
+                    logger.info(f"[STAGE 2] Applied multi-target ladder: {data['targets']}")
+            elif str(data.get("action") or "").upper() == "UPDATE_TGT":
+                # UPDATE_TGT must keep the child price / named leg. Parent ladders
+                # such as TARGETS : 140, 165 must not overwrite "KEEP TARGET 2 : 158".
+                child_only = str(tail or child_text or "")
+                child_price = self._extract_update_tgt_price(child_only)
+                if child_price and child_price > 0:
+                    data["target"] = float(child_price)
+                data["target_leg_index"] = int(self._extract_update_tgt_leg_index(child_only) or data.get("target_leg_index") or 0)
+                logger.info(
+                    f"[STAGE 2] UPDATE_TGT kept child target {data.get('target')} "
+                    f"leg={data.get('target_leg_index') or 'ALL'}"
+                )
 
             logger.info(f"[STAGE 2] Signal ready: {data['action']} {data['stock']} "
                         f"strike={data.get('strike')} {data.get('option_type')} "

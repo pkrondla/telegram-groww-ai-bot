@@ -293,7 +293,18 @@ class StateEngine:
         pending = self._trader._load_pending()
         updated = False
         for item in pending:
-            if item.get("trading_symbol", "") != symbol or not self._pending_item_in_channel(item, channel_id):
+            item_symbol = str(
+                item.get("trading_symbol")
+                or (item.get("trade_data") or {}).get("trading_symbol")
+                or ""
+            )
+            same = getattr(self._trader, "_same_channel_contract", None)
+            matched = (
+                same(item_symbol, symbol)
+                if callable(same)
+                else broker_symbol(item_symbol) == broker_symbol(symbol)
+            )
+            if not matched or not self._pending_item_in_channel(item, channel_id):
                 continue
             td = item.get("trade_data") or {}
             old_tgt = td.get("target", 0)

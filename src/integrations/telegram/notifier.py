@@ -179,14 +179,27 @@ class Notifier:
         msg = f"❌ Error in {context}\n\n{error}"
         await self.send(msg, parse_mode=None)
 
-    async def send_channel_echo(self, text: str):
+    @staticmethod
+    def channel_echo_header(channel_name: str = "", chat_id=None) -> str:
+        """Use the Telegram channel title when known, otherwise CHANNEL(id)."""
+        name = str(channel_name or "").strip()
+        if name:
+            return name
+        if chat_id is not None and str(chat_id).strip() != "":
+            try:
+                return f"CHANNEL({int(chat_id)})"
+            except (TypeError, ValueError):
+                return f"CHANNEL({chat_id})"
+        return "CHANNEL"
+
+    async def send_channel_echo(self, text: str, *, channel_name: str = "", chat_id=None):
         """Forward a raw source-channel message verbatim to the admin as a plain alert."""
         body = (text or "").strip()
         if not body:
             return
         if len(body) > self._CHANNEL_ECHO_MAX:
             body = body[: self._CHANNEL_ECHO_MAX] + "\n… [truncated]"
-        msg = f"📩 CHANNEL\n\n{body}"
+        msg = f"📩 {self.channel_echo_header(channel_name, chat_id)}\n\n{body}"
         await self.send(msg, parse_mode=None)
 
     # ------------------------------------------------------------------

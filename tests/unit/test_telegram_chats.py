@@ -20,6 +20,7 @@ from src.core.config import Config  # noqa: E402
 from src.core.env_file import load_telegram_chat_overrides, parse_chat_id  # noqa: E402
 from src.integrations.telegram.listener import (  # noqa: E402
     BotListener,
+    _CatchupEvent,
     authorized_bot_command_text,
     is_bot_generated_text,
     is_own_bot_sender,
@@ -202,6 +203,67 @@ class TestAdminCommands(unittest.TestCase):
         notifier.remember_outgoing("Bot Status: STARTED")
         self.assertTrue(notifier.is_recent_outgoing("Bot Status: STARTED"))
         self.assertFalse(notifier.is_recent_outgoing("buy now"))
+
+
+class TestChannelEchoHeader(unittest.TestCase):
+    def test_uses_channel_name_when_available(self):
+        self.assertEqual(
+            Notifier.channel_echo_header("CHARTIANS FNO PREMIUM", -1002153367077),
+            "CHARTIANS FNO PREMIUM",
+        )
+
+    def test_falls_back_to_channel_id(self):
+        self.assertEqual(
+            Notifier.channel_echo_header("", -1001488098286),
+            "CHANNEL(-1001488098286)",
+        )
+        self.assertEqual(Notifier.channel_echo_header("  ", None), "CHANNEL")
+
+
+class TestResolveSignalChannelTitle(unittest.TestCase):
+    def test_uses_live_event_chat_title(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        listener = SimpleNamespace(_channel_titles={}, client=None)
+        event = SimpleNamespace(
+            chat_id=-1002153367077,
+            chat=SimpleNamespace(title="CHARTIANS [ FNO ] PREMIUM CHAN"),
+        )
+
+        title = asyncio.run(BotListener._resolve_signal_channel_title(listener, event))
+        self.assertEqual(title, "CHARTIANS [ FNO ] PREMIUM CHAN")
+        self.assertEqual(
+            listener._channel_titles[-1002153367077],
+            "CHARTIANS [ FNO ] PREMIUM CHAN",
+        )
+
+    def test_catchup_event_looks_up_title_by_id(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        class _Client:
+            async def get_entity(self, chat_id):
+                self.chat_id = chat_id
+                return SimpleNamespace(title="Money Purse")
+
+        client = _Client()
+        listener = SimpleNamespace(_channel_titles={}, client=client)
+        event = _CatchupEvent(SimpleNamespace(raw_text="BUY", id=1), -1001488098286)
+
+        title = asyncio.run(BotListener._resolve_signal_channel_title(listener, event))
+        self.assertEqual(title, "Money Purse")
+        self.assertEqual(client.chat_id, -1001488098286)
+
+    def test_returns_empty_when_name_cannot_be_resolved(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        listener = SimpleNamespace(_channel_titles={}, client=None)
+        event = SimpleNamespace(chat_id=-1001, chat=None)
+        title = asyncio.run(BotListener._resolve_signal_channel_title(listener, event))
+        self.assertEqual(title, "")
+        self.assertEqual(Notifier.channel_echo_header(title, event.chat_id), "CHANNEL(-1001)")
 
 
 class TestCommandReplyMirror(unittest.TestCase):

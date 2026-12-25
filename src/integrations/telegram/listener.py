@@ -331,6 +331,7 @@ class BotListener:
         self._tasks: list[asyncio.Task] = []
         self._seen_message_ids: set[tuple[int, int]] = set()
         self._recent_signal_texts: dict[tuple[int, str], float] = {}
+        self._channel_titles: dict[int, str] = {}
 
     @staticmethod
     def _parse_hhmm_ist(raw: str) -> tuple[int, int] | None:
@@ -1837,7 +1838,12 @@ class BotListener:
         # otherwise the copy would be posted back into the source channel.
         if should_forward_signal_message(event.chat_id, Config.alerts_chat_id()):
             try:
-                await self.notifier.send_channel_echo(child_text)
+                channel_name = await self._resolve_signal_channel_title(event)
+                await self.notifier.send_channel_echo(
+                    child_text,
+                    channel_name=channel_name,
+                    chat_id=event.chat_id,
+                )
             except Exception as e:
                 logger.warning(f"[STAGE 1] Channel echo failed (non-fatal): {e}")
 
@@ -1950,6 +1956,38 @@ class BotListener:
         else:
             logger.info("[STAGE 4] No result returned — signal suppressed by all account engines.")
         logger.info("─" * 60)
+
+    async def _resolve_signal_channel_title(self, event) -> str:
+        """Return the Telegram channel title when it can be resolved."""
+        try:
+            chat_id = int(getattr(event, "chat_id", 0) or 0)
+        except (TypeError, ValueError):
+            chat_id = 0
+        cached = self._channel_titles.get(chat_id, "")
+        if cached:
+            return cached
+
+        title = ""
+        chat = getattr(event, "chat", None)
+        if chat is not None:
+            title = str(getattr(chat, "title", None) or "").strip()
+        if not title:
+            getter = getattr(event, "get_chat", None)
+            if callable(getter):
+                try:
+                    chat = await getter()
+                    title = str(getattr(chat, "title", None) or "").strip()
+                except Exception:
+                    title = ""
+        if not title and self.client is not None and chat_id:
+            try:
+                entity = await self.client.get_entity(chat_id)
+                title = str(getattr(entity, "title", None) or "").strip()
+            except Exception as e:
+                logger.warning(f"[STAGE 1] Channel title lookup failed for {chat_id}: {e}")
+        if title and chat_id:
+            self._channel_titles[chat_id] = title
+        return title
 
     @staticmethod
     def _looks_like_entry_signal(text: str) -> bool:
@@ -2230,6 +2268,8 @@ class BotListener:
                     title = getattr(entity, "title", None) or title
                 except Exception as e:
                     logger.warning(f"Signal channel lookup failed for {channel.chat_id}: {e}")
+            if title and title != str(channel.chat_id):
+                self._channel_titles[int(channel.chat_id)] = title
             signal_lines.append(f"{title} ({channel.chat_id}, {state})")
             logger.info(f"📡 SIGNAL CHANNEL: {title} ({channel.chat_id}, {state})")
         try:

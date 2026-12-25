@@ -482,9 +482,17 @@ class BotListener:
                 if not self._is_broker_window_open_ist():
                     continue
                 parts = []
+                compact = len(self.multi_account.runtimes()) > 1
                 for account_id, rt in self.multi_account.runtimes().items():
                     msg = await asyncio.to_thread(rt.trader.run_eod_summary_tick)
                     if msg:
+                        if compact and str(msg).startswith("📊"):
+                            msg = await asyncio.to_thread(
+                                rt.trader._build_profit_summary_text,
+                                "day",
+                                compact=True,
+                                include_header=False,
+                            )
                         parts.append(f"[{account_id}]\n{msg}")
                 if parts:
                     logger.info("[EOD] Sending end-of-day summary alert.")
@@ -1626,6 +1634,7 @@ class BotListener:
                 "profit_month": "month",
             }[command]
             parts = []
+            compact = len(self.multi_account.runtimes()) > 1
             for account_id, rt in self.multi_account.runtimes().items():
                 try:
                     await asyncio.to_thread(
@@ -1636,7 +1645,10 @@ class BotListener:
                         f"[PROFIT][{account_id}] Pre-summary reconcile failed: {e}"
                     )
                 msg = await asyncio.to_thread(
-                    rt.trader._build_profit_summary_text, period
+                    rt.trader._build_profit_summary_text,
+                    period,
+                    compact=compact,
+                    include_header=not compact,
                 )
                 parts.append(f"[{account_id}]\n{msg}")
             title = {
@@ -1661,9 +1673,14 @@ class BotListener:
         elif command.startswith("profit_signal:"):
             sym = command.split(":", 1)[1].strip().upper()
             parts = []
+            compact = len(self.multi_account.runtimes()) > 1
             for account_id, rt in self.multi_account.runtimes().items():
                 msg = await asyncio.to_thread(
-                    rt.trader._build_profit_summary_text, "signal", symbol_filter=sym
+                    rt.trader._build_profit_summary_text,
+                    "signal",
+                    symbol_filter=sym,
+                    compact=compact,
+                    include_header=not compact,
                 )
                 parts.append(f"[{account_id}]\n{msg}")
             await self.notifier.send_alert(f"Signal P&L — {sym}", "\n\n".join(parts))

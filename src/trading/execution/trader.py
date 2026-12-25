@@ -1560,6 +1560,8 @@ class Trader:
         period: str = "day",
         *,
         symbol_filter: str | None = None,
+        compact: bool = False,
+        include_header: bool = True,
     ) -> str:
         """
         Unified profit summary covering:
@@ -1571,7 +1573,9 @@ class Trader:
             dates for that symbol.
         """
         if symbol_filter:
-            return self._build_signal_summary_text(symbol_filter)
+            return self._build_signal_summary_text(
+                symbol_filter, compact=compact, include_header=include_header
+            )
 
         start, end, label = self._profit_period_bounds(period)
         try:
@@ -1601,10 +1605,11 @@ class Trader:
                     if pid:
                         signals_seen.add(pid)
                 body_lines.append(f"{sym}: {self._fmt_inr(sym_total)}")
-                include_date = period != "day"
-                for r in rs:
-                    body_lines.append(self._format_leg_line(r, include_date=include_date))
-                body_lines.append("")
+                if not compact:
+                    include_date = period != "day"
+                    for r in rs:
+                        body_lines.append(self._format_leg_line(r, include_date=include_date))
+                    body_lines.append("")
             if body_lines and body_lines[-1] == "":
                 body_lines.pop()
         else:
@@ -1641,14 +1646,17 @@ class Trader:
                     tgt = float(self._num_or(rec.get("target"), 0.0))
                     stage = str(rec.get("sl_progress_stage") or "NONE").upper()
                     stage_note = f", stage={stage}" if stage and stage != "NONE" else ""
-                    open_lines.append(
-                        f"• {sym} | {side} | qty={qty} | entry={entry:.2f} | "
-                        f"sl={sl_true:.2f} | tgt={tgt:.2f}{stage_note}"
-                    )
+                    if compact:
+                        open_lines.append(f"• {sym} qty={qty} @{entry:.2f}")
+                    else:
+                        open_lines.append(
+                            f"• {sym} | {side} | qty={qty} | entry={entry:.2f} | "
+                            f"sl={sl_true:.2f} | tgt={tgt:.2f}{stage_note}"
+                        )
                 open_section = "\n\nOpen positions (carry-forward)\n" + "\n".join(open_lines)
 
         metrics_section = ""
-        if period == "day":
+        if period == "day" and not compact:
             try:
                 metrics_snap = metrics.snapshot()
             except Exception:
@@ -1666,16 +1674,32 @@ class Trader:
 
         body_text = "\n".join(body_lines) if body_lines else "• No realized leg exits in this period."
         title_period = period.capitalize() if period in ("day", "week", "month") else period
-        return (
-            f"📊 Trading P&L — {title_period} {label}\n\n"
-            f"Per-leg P&L\n{body_text}{pending_section}{open_section}\n\n"
+        total_line = (
             f"Total: {self._fmt_inr(total_inr)} | "
             f"{len(signals_seen)} signal{'s' if len(signals_seen) != 1 else ''}, "
             f"{len(settled)} leg exit{'s' if len(settled) != 1 else ''}"
+        )
+        if compact:
+            body = f"{total_line}\n{body_text}{pending_section}{open_section}"
+            if include_header:
+                return f"📊 Trading P&L — {title_period} {label}\n{body}"
+            return body
+        header = f"📊 Trading P&L — {title_period} {label}\n\n" if include_header else ""
+        section = "Per-leg P&L\n" if include_header or not compact else ""
+        return (
+            f"{header}"
+            f"{section}{body_text}{pending_section}{open_section}\n\n"
+            f"{total_line}"
             f"{metrics_section}"
         )
 
-    def _build_signal_summary_text(self, symbol: str) -> str:
+    def _build_signal_summary_text(
+        self,
+        symbol: str,
+        *,
+        compact: bool = False,
+        include_header: bool = True,
+    ) -> str:
         """All-time per-signal view for one symbol, grouped by parent_trade_id."""
         sym = str(symbol or "").strip().upper()
         if not sym:
@@ -1686,7 +1710,10 @@ class Trader:
             logger.warning(f"[PROFIT] Failed to load leg_exits for symbol {sym}: {e}")
             rows = []
         if not rows:
-            return f"📊 Signal P&L — {sym}\n\n• No leg exits recorded for this symbol."
+            empty = "• No leg exits recorded for this symbol."
+            if include_header:
+                return f"📊 Signal P&L — {sym}\n\n{empty}"
+            return empty
 
         groups: dict[str, list[dict]] = {}
         for r in rows:
@@ -1722,19 +1749,21 @@ class Trader:
                 sig_total += float(leg.get("pnl_inr") or 0.0)
                 sig_lines.append(self._format_leg_line(leg, include_date=True))
             grand_total += sig_total
+            tail = self._fmt_inr(sig_total) + (" (pending legs not included)" if sig_pending else "")
+            if compact:
+                lines.append(f"{opened or pid}: {tail}")
+                continue
             lines.append(f"[{pid}] Opened: {opened or 'unknown'}")
             lines.extend(sig_lines)
-            tail = self._fmt_inr(sig_total) + (" (pending legs not included)" if sig_pending else "")
             lines.append(f"  Signal total: {tail}")
             lines.append("")
         if lines and lines[-1] == "":
             lines.pop()
 
-        return (
-            f"📊 Signal P&L — {sym}\n\n"
-            + "\n".join(lines)
-            + f"\n\nGrand total: {self._fmt_inr(grand_total)}"
-        )
+        body = "\n".join(lines) + f"\n\nGrand total: {self._fmt_inr(grand_total)}"
+        if include_header:
+            return f"📊 Signal P&L — {sym}\n\n{body}"
+        return body
 
     _BROKER_REALIZED_PNL_KEYS = frozenset({
         "realized_pnl",

@@ -47,6 +47,7 @@ class Notifier:
     """
 
     _CHANNEL_ECHO_MAX = 3500
+    _TELEGRAM_TEXT_MAX = 4000
     _OUTGOING_LIMIT = 50
 
     def __init__(self, telegram_client=None):
@@ -86,14 +87,48 @@ class Notifier:
     # Public API
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def split_telegram_text(message: str, limit: int | None = None) -> list[str]:
+        """Split text so each Telegram send stays under the 4096-character cap."""
+        text = str(message or "")
+        max_len = int(limit or Notifier._TELEGRAM_TEXT_MAX)
+        if not text:
+            return []
+        if len(text) <= max_len:
+            return [text]
+        chunks: list[str] = []
+        current = ""
+        for line in text.splitlines(keepends=True):
+            if len(line) > max_len:
+                if current:
+                    chunks.append(current.rstrip("\n"))
+                    current = ""
+                for start in range(0, len(line), max_len):
+                    piece = line[start : start + max_len].rstrip("\n")
+                    if piece:
+                        chunks.append(piece)
+                continue
+            if current and len(current) + len(line) > max_len:
+                chunks.append(current.rstrip("\n"))
+                current = line
+            else:
+                current += line
+        if current:
+            chunks.append(current.rstrip("\n"))
+        return chunks or [text[:max_len]]
+
     async def send(self, message: str, *, parse_mode: str | None = None):
         """Send a notification to the alerts channel, or to command-reply chats."""
-        self.remember_outgoing(message)
-        if self._mirror_to_command_chat:
-            for chat_id in self._command_reply_chat_ids():
-                await self._deliver(chat_id, message, parse_mode=parse_mode)
+        chunks = self.split_telegram_text(message)
+        if not chunks:
             return
-        await self._deliver(Config.alerts_chat_id(), message, parse_mode=parse_mode)
+        for chunk in chunks:
+            self.remember_outgoing(chunk)
+            if self._mirror_to_command_chat:
+                for chat_id in self._command_reply_chat_ids():
+                    await self._deliver(chat_id, chunk, parse_mode=parse_mode)
+            else:
+                await self._deliver(Config.alerts_chat_id(), chunk, parse_mode=parse_mode)
 
     async def send_signal_result(self, action: str, symbol: str, result: str):
         """Formatted trade action result notification."""

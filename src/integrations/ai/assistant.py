@@ -667,6 +667,29 @@ class Assistant:
         return None
 
     @classmethod
+    def _extract_latest_signal_stop_loss(cls, text: str) -> float | None:
+        """Read the last stated entry stop, so a revised SL wins over the original."""
+        raw = str(text or "")
+        if not raw.strip():
+            return None
+        latest = None
+        for line in raw.replace("\r", "\n").split("\n"):
+            if re.search(r"\b(?:TARGET|TGT)\b", line, re.IGNORECASE) and not re.search(
+                r"\b(?:SL|STOP|SOURCE)\b", line, re.IGNORECASE
+            ):
+                continue
+            match = cls._SIGNAL_SL_RE.search(line)
+            if not match:
+                continue
+            try:
+                value = float(match.group(1))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                latest = value
+        return latest
+
+    @classmethod
     def _is_reentry_instruction(cls, text: str) -> bool:
         n = cls._normalize_for_match(text)
         if not n:
@@ -730,6 +753,117 @@ class Assistant:
                 if value > 0:
                     return value
         return None
+
+    @classmethod
+    def _extract_latest_entry_price(cls, text: str) -> float | None:
+        """Return the last BUY / ABOVE / ENTRY price in the message."""
+        raw = str(text or "")
+        if not raw.strip():
+            return None
+        latest = None
+        for match in re.finditer(
+            r"\bBUY\s+(\d+(?:\.\d+)?)(?!\s*(?:[-–—/]|TO)\s*\d)"
+            r"|\bABOVE\s+(\d+(?:\.\d+)?)(?!\s*(?:[-–—/]|TO)\s*\d)"
+            r"|\b(?:AGAIN\s+)?(?:TAKE\s+)?(?:NEW\s+)?ENTRY\s+(?:AT\s+|ABOVE\s+)?(\d+(?:\.\d+)?)",
+            raw,
+            re.IGNORECASE,
+        ):
+            for group in match.groups():
+                if not group:
+                    continue
+                try:
+                    value = float(group)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0:
+                    latest = value
+                    break
+        return latest
+
+    @classmethod
+    def _extract_latest_signal_targets(cls, text: str) -> list[float]:
+        """Return the last target ladder in the message, ignoring earlier setups."""
+        raw = str(text or "")
+        if not raw.strip():
+            return []
+        latest: list[float] = []
+        for line in raw.replace("\r", "\n").split("\n"):
+            found = cls._extract_signal_targets(line)
+            if found:
+                latest = found
+        return latest
+
+    def _apply_revised_entry_levels(
+        self,
+        data: dict,
+        *,
+        revision_text: str,
+        fallback_text: str = "",
+        prefer_latest: bool = False,
+    ) -> dict:
+        """Apply follow-up entry / SL / targets, falling back to the original signal."""
+        if not isinstance(data, dict):
+            return data
+        data["reentry"] = True
+        revision = str(revision_text or "")
+        fallback = str(fallback_text or "")
+        if prefer_latest:
+            entry = self._extract_latest_entry_price(revision) or self._extract_latest_entry_price(fallback)
+        else:
+            entry = (
+                self._extract_reentry_price(revision)
+                or self._extract_breakout_trigger(revision)
+                or self._extract_latest_entry_price(revision)
+            )
+        if entry and entry > 0:
+            data["entry_range"] = [float(entry), float(entry)]
+            data["buy_range_min"] = float(entry)
+            data["buy_range_max"] = float(entry)
+
+        revision_sl = (
+            self._extract_latest_signal_stop_loss(revision)
+            if prefer_latest
+            else self._extract_signal_stop_loss(revision)
+        )
+        if revision_sl:
+            data["stop_loss"] = float(revision_sl)
+        else:
+            try:
+                sl_now = float(data.get("stop_loss") or 0)
+            except (TypeError, ValueError):
+                sl_now = 0.0
+            if sl_now <= 0:
+                fallback_sl = self._extract_latest_signal_stop_loss(fallback) or self._extract_signal_stop_loss(
+                    fallback
+                )
+                if fallback_sl:
+                    data["stop_loss"] = float(fallback_sl)
+
+        revision_targets = (
+            self._extract_latest_signal_targets(revision)
+            if prefer_latest
+            else self._extract_signal_targets(revision)
+        )
+        if revision_targets:
+            data["targets"] = [float(x) for x in revision_targets[:3]]
+            data["target"] = float(revision_targets[0])
+        else:
+            try:
+                tgt_now = float(data.get("target") or 0)
+            except (TypeError, ValueError):
+                tgt_now = 0.0
+            if tgt_now <= 0:
+                fallback_targets = self._extract_latest_signal_targets(fallback) or self._extract_signal_targets(
+                    fallback
+                )
+                if fallback_targets:
+                    data["targets"] = [float(x) for x in fallback_targets[:3]]
+                    data["target"] = float(fallback_targets[0])
+        logger.info(
+            f"[STAGE 2] Revised entry levels: range={data.get('entry_range')} "
+            f"sl={data.get('stop_loss')} tgt={data.get('target')} targets={data.get('targets')}"
+        )
+        return data
 
     @staticmethod
     def _has_explicit_zero_sl(text: str) -> bool:
@@ -924,6 +1058,13 @@ class Assistant:
             if not m:
                 continue
             rest = m.group(1)
+            # Same-line stops such as "Tgt 45/60/80/120 Sl 15" must not become targets.
+            rest = re.split(
+                r"\b(?:SL|STOP\s*LOSS|STOPLOSS|SOURCE)\b",
+                rest,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
             # Skip lines that are hit-announcements, e.g. "TARGET 2 : 374 HITS".
             # These contain a HIT / HITS token and are informational, not a price
             # ladder directive.  Accepting them would parse ordinal indices (1, 2)
@@ -2135,7 +2276,7 @@ Rules:
                     return None
 
         # Re-entry replies ("Above 505 again take new entry", "we again buy in same level")
-        # reuse the parent instrument and the child's (or parent's) entry levels.
+        # reuse the parent instrument. Child entry / SL / targets replace the original setup.
         if has_context and tail.strip() and self._is_reentry_instruction(tail):
             if self._detect_range_extend(tail) is None and not self._detect_forced_intent(tail, tail):
                 logger.info("[STAGE 2] Deterministic intent: BUY (re-entry reply).")
@@ -2149,8 +2290,8 @@ Rules:
                 if data and (data.get("is_trade") or self._has_symbol_fields(data)):
                     data["is_trade"] = True
                     data["action"] = "BUY"
-                    child_price = self._extract_reentry_price(tail) or self._extract_breakout_trigger(tail)
                     parent_src = context_inner or parent_text
+                    child_price = self._extract_reentry_price(tail) or self._extract_breakout_trigger(tail)
                     if child_price and child_price > 0:
                         data["entry_range"] = [float(child_price), float(child_price)]
                     elif not self._valid_entry_range(data):
@@ -2163,14 +2304,6 @@ Rules:
                             data["entry_range"] = [float(parent_trigger), float(parent_trigger)]
                         elif parent_price:
                             data["entry_range"] = [float(parent_price), float(parent_price)]
-                    try:
-                        sl_now = float(data.get("stop_loss") or 0)
-                    except (TypeError, ValueError):
-                        sl_now = 0.0
-                    if sl_now <= 0:
-                        parent_sl = self._extract_signal_stop_loss(parent_src)
-                        if parent_sl:
-                            data["stop_loss"] = float(parent_sl)
                     repair_source = "\n".join(
                         [str(parent_src or ""), str(tail or child_text or "")]
                     )
@@ -2178,6 +2311,11 @@ Rules:
                     if not self._valid_entry_range(data):
                         data = self._repair_breakout_entry_range(data, parent_src)
                     data = self._repair_buy_stop_loss(data, repair_source)
+                    data = self._apply_revised_entry_levels(
+                        data,
+                        revision_text=tail or child_text,
+                        fallback_text=parent_src,
+                    )
                     data = self._repair_undated_index_expiry(data, repair_source)
                     data = self._repair_index_expiry_year(data)
                     data, reason = self._validate_intent(
@@ -2196,7 +2334,7 @@ Rules:
                     logger.info(
                         f"[STAGE 2] Signal ready: BUY re-entry {data.get('stock')} "
                         f"@ {data.get('buy_range_min')}-{data.get('buy_range_max')} "
-                        f"sl={data.get('stop_loss')}"
+                        f"sl={data.get('stop_loss')} tgt={data.get('target')}"
                     )
                     return data
                 logger.info("[STAGE 2] Re-entry: could not resolve instrument from parent — ignoring.")
@@ -2762,12 +2900,23 @@ Return is_trade: false for:
                         str(tail or ""),
                     ]
                 )
-                signal_targets = self._extract_signal_targets(ladder_source)
-                logger.info(f"[STAGE 2] Parsed ladder targets from message: {signal_targets}")
-                if len(signal_targets) >= 2:
-                    data["targets"] = signal_targets[:3]
-                    data["target"] = float(signal_targets[0])
-                    logger.info(f"[STAGE 2] Applied multi-target ladder: {data['targets']}")
+                revision_scan = tail if (has_context and tail.strip()) else (child_text or text)
+                if self._is_reentry_instruction(revision_scan) or self._is_reentry_instruction(ladder_source):
+                    # Combined follow-ups restate the original setup, then give new levels.
+                    data = self._apply_revised_entry_levels(
+                        data,
+                        revision_text=ladder_source,
+                        fallback_text=context_inner or parent_text,
+                        prefer_latest=True,
+                    )
+                    data = self._apply_entry_style(data, ladder_source)
+                else:
+                    signal_targets = self._extract_signal_targets(ladder_source)
+                    logger.info(f"[STAGE 2] Parsed ladder targets from message: {signal_targets}")
+                    if len(signal_targets) >= 2:
+                        data["targets"] = signal_targets[:3]
+                        data["target"] = float(signal_targets[0])
+                        logger.info(f"[STAGE 2] Applied multi-target ladder: {data['targets']}")
             elif str(data.get("action") or "").upper() == "UPDATE_TGT":
                 # UPDATE_TGT must keep the child price / named leg. Parent ladders
                 # such as TARGETS : 140, 165 must not overwrite "KEEP TARGET 2 : 158".

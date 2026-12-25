@@ -132,7 +132,10 @@ class StateEngine:
         )
 
         with self._slice_lock(channel_id, symbol):
-            if self._has_open_slice(channel_id, symbol) or self._has_pending_slice(channel_id, symbol):
+            reentry = bool(getattr(signal, "reentry", False))
+            open_slice = self._has_open_slice(channel_id, symbol)
+            pending_slice = self._has_pending_slice(channel_id, symbol)
+            if open_slice or (pending_slice and not reentry):
                 logger.info(
                     f"[STAGE 3] DUPLICATE: {symbol} already open or pending on channel {channel_id} — skipping."
                 )
@@ -140,6 +143,13 @@ class StateEngine:
                     f"⚠️ DUPLICATE: {symbol} already has an open or pending position on channel {channel_id}. "
                     "Signal ignored."
                 )
+            if pending_slice and reentry:
+                cancel = getattr(self._trader, "cancel_pending_entries_for_symbol", None)
+                if callable(cancel):
+                    notes = cancel(symbol, reason="REENTRY", channel_id=channel_id) or []
+                    logger.info(
+                        f"[STAGE 3] Re-entry replaced pending setup for {symbol} on channel {channel_id}: {notes}"
+                    )
 
             logger.info(f"[STAGE 3] Forwarding {signal.action} {symbol} to executor.")
             metrics.increment("trades_entered")

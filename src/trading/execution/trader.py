@@ -9173,9 +9173,10 @@ class Trader:
         trade_data["stock"] = found_symbol
         trade_data["trading_symbol"] = found_symbol
         channel_id = int(trade_data.get("signal_channel_id") or self.current_signal_channel() or 0)
-        if action == "BUY" and (
-            self.has_open_slice(channel_id, found_symbol) or self.has_pending_slice(channel_id, found_symbol)
-        ):
+        reentry = bool(trade_data.get("reentry"))
+        open_slice = action == "BUY" and self.has_open_slice(channel_id, found_symbol)
+        pending_slice = action == "BUY" and self.has_pending_slice(channel_id, found_symbol)
+        if open_slice or (pending_slice and not reentry):
             logger.info(
                 f"[STAGE 4] DUPLICATE after series resolve: {found_symbol} already open or pending "
                 f"on channel {channel_id}."
@@ -9183,6 +9184,13 @@ class Trader:
             return (
                 f"⚠️ DUPLICATE: {found_symbol} already has an open or pending position on channel {channel_id}. "
                 "Signal ignored."
+            )
+        if pending_slice and reentry:
+            self.cancel_pending_entries_for_symbol(
+                found_symbol, reason="REENTRY", channel_id=channel_id
+            )
+            logger.info(
+                f"[STAGE 4] Re-entry replaced pending setup for {found_symbol} on channel {channel_id}."
             )
         low, high = trade_data.get("entry_range", [0, 0])
         logger.info(f"[STAGE 4] LTP={ltp} | entry_range={low}-{high}")

@@ -76,6 +76,10 @@ class TestExtractSignalTargets:
         result = Assistant._extract_signal_targets(text)
         assert result == [50.0, 75.0]
 
+    def test_same_line_sl_is_not_a_target(self):
+        result = Assistant._extract_signal_targets("Buy 35 Tgt 45/60/80/120 Sl 15")
+        assert result == [45.0, 60.0, 80.0, 120.0]
+
 
 class TestSplitContextAndTail:
     def test_plain_message_returns_empty_context(self):

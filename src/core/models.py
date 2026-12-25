@@ -82,6 +82,7 @@ class TradeSignal:
     signal_channel_id: int = 0
     entry_style: str = ""
     trail_policy: bool = False
+    reentry: bool = False
 
     # Parser metadata
     raw_child_text: str = ""
@@ -158,6 +159,7 @@ class TradeSignal:
             signal_channel_id=int(float(data.get("signal_channel_id", 0) or 0)),
             entry_style=str(data.get("entry_style", "") or "").upper(),
             trail_policy=bool(data.get("trail_policy")),
+            reentry=bool(data.get("reentry")),
             raw_child_text=raw_child,
             raw_parent_text=raw_parent,
             is_reply=is_reply,
@@ -221,6 +223,7 @@ class TradeSignal:
             "signal_channel_id": int(self.signal_channel_id or 0),
             "entry_style": str(self.entry_style or "").upper(),
             "trail_policy": bool(self.trail_policy),
+            "reentry": bool(self.reentry),
             "raw_child_text": str(self.raw_child_text or ""),
             "raw_parent_text": str(self.raw_parent_text or ""),
         }

@@ -1785,6 +1785,12 @@ class BotListener:
             if len(self._seen_message_ids) > 4000:
                 self._seen_message_ids = set(list(self._seen_message_ids)[-2000:])
 
+        if Assistant.is_price_only_text(child_text):
+            logger.info(
+                f"[STAGE 1] Price-only channel tick '{child_text.strip()}' — skipping LLM."
+            )
+            return
+
         fingerprint = re.sub(r"\s+", " ", child_text).strip().upper()
         recent_key = (chat_id, fingerprint)
         now_mono = time.monotonic()

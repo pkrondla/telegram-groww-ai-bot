@@ -536,6 +536,19 @@ class Assistant:
                 return True
         return False
 
+    _PRICE_ONLY_RE = re.compile(
+        r"^\s*(?:₹|RS\.?|INR)?\s*\d{1,6}(?:,\d{2,3})*(?:\.\d{1,4})?\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def is_price_only_text(cls, text: str) -> bool:
+        """True for channel CMP ticks such as '510', '45.5', or '₹1,250'."""
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        return bool(cls._PRICE_ONLY_RE.fullmatch(raw))
+
     @classmethod
     def _is_ack_only_tail(cls, tail: str) -> bool:
         """
@@ -2062,6 +2075,9 @@ Rules:
             return None
 
         scan_text = tail or child_text or text
+        if self.is_price_only_text(scan_text):
+            logger.info("[STAGE 2] Decision: IGNORE — price-only channel tick, skipping LLM.")
+            return None
         if self._is_non_instruction_exit_text(scan_text) and not self._has_fresh_entry_call(scan_text):
             logger.info("[STAGE 2] Decision: IGNORE — question/scoreboard commentary, not an exit instruction.")
             return None

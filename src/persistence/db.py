@@ -174,6 +174,16 @@ _MIGRATIONS = [
     CREATE INDEX IF NOT EXISTS idx_active_account ON active_trades(account_id);
     INSERT OR IGNORE INTO schema_version VALUES (4);
     """,
+    # v5 — durable protection state, independent of active-book reconciliation.
+    """
+    CREATE TABLE IF NOT EXISTS protection_state (
+        account_id TEXT NOT NULL,
+        key        TEXT NOT NULL,
+        data       TEXT NOT NULL,
+        PRIMARY KEY (account_id, key)
+    );
+    INSERT OR IGNORE INTO schema_version VALUES (5);
+    """,
 ]
 
 
@@ -508,6 +518,36 @@ class Database:
                     """INSERT INTO active_trades(account_id, channel_id, symbol, data, updated_at)
                        VALUES (?,?,?,?,?)""",
                     (str(account_id), channel, broker, json.dumps(payload), now),
+                )
+            self._conn.commit()
+
+    def get_protection_state(self, account_id: str, key: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM protection_state WHERE account_id=? AND key=?",
+                (str(account_id), str(key)),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def list_protection_states(self, account_id: str, prefix: str) -> dict[str, dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, data FROM protection_state WHERE account_id=?",
+                (str(account_id),),
+            ).fetchall()
+        return {k[len(prefix):]: json.loads(v) for k, v in rows if k.startswith(prefix)}
+
+    def set_protection_state(self, account_id: str, key: str, data: dict | None) -> None:
+        with self._lock:
+            if data is None:
+                self._conn.execute(
+                    "DELETE FROM protection_state WHERE account_id=? AND key=?",
+                    (str(account_id), str(key)),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO protection_state(account_id, key, data) VALUES (?,?,?)",
+                    (str(account_id), str(key), json.dumps(data)),
                 )
             self._conn.commit()
 

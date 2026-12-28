@@ -35,7 +35,17 @@ _LTP_CACHE: dict[tuple[str, str, str], tuple[float, float]] = {}
 _LTP_CACHE_TTL_SEC = 3.0
 _LTP_CACHE_LOCK = threading.Lock()
 
-class Trader:
+from src.trading.execution.protection_fallback import (
+    OcoFallbackRequired,
+    ProtectionFallbackMixin,
+    _identity as _protection_identity,
+    fallback_rearm,
+    protection_lock,
+    serialized_protection,
+)
+
+
+class Trader(ProtectionFallbackMixin):
     """
     Handles order execution, instrument lookup, and local state management for Groww.
 
@@ -501,6 +511,7 @@ class Trader:
                     logger.error(f"Groww trading access check failed: {msg}")
             return False
 
+    @serialized_protection
     def reconcile_trades(self):
         """
         Synchronizes local active_trades.json with the broker's live state.
@@ -520,8 +531,12 @@ class Trader:
             positions_map = self._active_positions_map(product=self.DEFAULT_PRODUCT)
 
             updated_trades = {}
+            fallback_states = self._pf_all()
             for symbol, raw in local_trades.items():
                 rec = self._normalize_active_trade_record(raw)
+                if symbol in fallback_states:
+                    updated_trades[symbol] = rec
+                    continue
                 product = self._record_product(rec)
                 owned = self._owned_remaining_qty(rec)
                 if product == self.DEFAULT_PRODUCT:
@@ -2250,6 +2265,7 @@ class Trader:
             return None, 0
         return pos, self._position_quantity(pos)
 
+    @fallback_rearm
     def _rearm_oco_for_open_position(
         self,
         symbol: str,
@@ -2438,28 +2454,31 @@ class Trader:
                 )
                 continue
             def _create_rearm_leg(ref: str):
-                resp = self.client.create_smart_order(
-                    smart_order_type=self.client.SMART_ORDER_TYPE_OCO,
-                    reference_id=ref,
-                    segment=segment,
-                    trading_symbol=broker_symbol(symbol),
-                    quantity=leg_qty,
-                    net_position_quantity=leg_qty,
-                    transaction_type="SELL",
-                    product_type=product_type,
-                    exchange=exchange,
-                    duration="DAY",
-                    target={
-                        "trigger_price": float(leg_target),
-                        "price": None,
-                        "order_type": "MARKET",
-                    },
-                    stop_loss={
-                        "trigger_price": float(leg_sl),
-                        "price": float(leg_sl),
-                        "order_type": "SL",
-                    },
-                )
+                try:
+                    if self.protection_mode() == "REGULAR":
+                        raise OcoFallbackRequired("", oco_failed=False)
+                    resp = self._create_smart_order_logged(
+                        _source="rearm-or-automatic-retry",
+                        **self._pf_oco_request(
+                            ref, segment, symbol, leg_qty, product_type, exchange, leg_target, leg_sl
+                        ),
+                    )
+                    self._pf_check_oco_response(resp)
+                except OcoFallbackRequired as switch:
+                    switch.details = dict(
+                        exchange=exchange, segment=segment,
+                        initial_plan=rebuilt_plan, created_legs=list(created_legs),
+                    )
+                    raise
+                except Exception as exc:
+                    raise OcoFallbackRequired(
+                        str(exc),
+                        oco_failed=True,
+                        details=dict(
+                            exchange=exchange, segment=segment,
+                            initial_plan=rebuilt_plan, created_legs=list(created_legs),
+                        ),
+                    ) from exc
                 logger.info(
                     f"[REARM] OCO create response {symbol}: ref={ref} target={leg_target} sl={leg_sl} "
                     f"resp={(str(resp) or '')[:800]}"
@@ -2481,6 +2500,8 @@ class Trader:
             )
             try:
                 new_id, target_order_id, stop_order_id, has_target, has_stop = _create_rearm_leg(rearm_ref)
+            except OcoFallbackRequired:
+                raise
             except Exception as e:
                 msg = str(e)
                 if "cannot exceed position quantity" in msg.lower():
@@ -2513,6 +2534,8 @@ class Trader:
                 retry_ref = str(uuid.uuid4())[:15]
                 try:
                     new_id, target_order_id, stop_order_id, has_target, has_stop = _create_rearm_leg(retry_ref)
+                except OcoFallbackRequired:
+                    raise
                 except Exception as re:
                     logger.warning(f"[REARM] OCO retry create failed for {symbol}: {re}")
                     has_target, has_stop = False, False
@@ -3210,6 +3233,7 @@ class Trader:
             msg += f" ({detail})"
         return msg
 
+    @serialized_protection
     def _execute_rearm_for_symbol(
         self,
         *,
@@ -3230,6 +3254,25 @@ class Trader:
             "primary_alert": str,
           }
         """
+        key = self._lookup_key(symbol, self._load_active_trades()) or symbol
+        with self._pf_channel(key):
+            fallback = self._pf_find(key)
+        if fallback:
+            with self._pf_channel(key):
+                self._pf_sync(fallback, force=(source == "admin"))
+            current = self._pf_get(key)
+            success = current is None or self._pf_is_protected(current)
+            summary = self._pf_summary(current)
+            return {
+                "rearmed": 0,
+                "line": summary if source == "admin" else None,
+                "attempted": source == "admin",
+                "success": success,
+                "primary_alert": (
+                    f"{broker_symbol(key)}: linked protection already attached."
+                    if source == "admin" and success else ""
+                ),
+            }
         payload_cache: dict[str, dict] = {}
         rec_norm = self._normalize_active_trade_record(rec)
         pos = pos or {}
@@ -3531,6 +3574,7 @@ class Trader:
         except Exception as e:
             logger.warning(f"[RECONCILE] Pending cancel after flat failed for {symbol}: {e}")
 
+    @serialized_protection
     def maintain_active_trades(self, *, include_rearm: bool = True) -> dict:
         """
         Position/book maintenance (split concerns):
@@ -3558,6 +3602,8 @@ class Trader:
         except Exception as e:
             logger.warning(f"[RECONCILE] Pending leg-exit backfill failed: {e}")
 
+        if self._pf_all():
+            self.monitor_protection_fallbacks()
         local = self._load_active_trades()
         if not local:
             return stats
@@ -3569,8 +3615,18 @@ class Trader:
         # shrinks to that net. Multiple slices close only from their own orders.
         updated = {}
         groups: dict[str, list[tuple[str, object]]] = {}
+        fallback_states = self._pf_all()
         for symbol, raw in local.items():
+            if symbol in fallback_states:
+                # The fallback monitor owns reconciliation of linked regular orders.
+                updated[symbol] = self._normalize_active_trade_record(raw)
+                continue
             groups.setdefault(broker_symbol(symbol), []).append((symbol, raw))
+
+        for symbol in fallback_states:
+            broker_sym = broker_symbol(symbol)
+            if symbol in local and broker_sym in groups:
+                groups[broker_sym].append((symbol, local[symbol]))
 
         for broker_sym, slices in groups.items():
             if len(slices) == 1:
@@ -3608,6 +3664,9 @@ class Trader:
             for symbol, raw in slices:
                 nrec = self._normalize_active_trade_record(raw)
                 owned = self._owned_remaining_qty(nrec)
+                if symbol in fallback_states:
+                    open_slices.append((symbol, nrec, owned))
+                    continue
                 if owned <= 0 or broker_qty == 0:
                     self._journal_reconciled_close(
                         symbol, nrec, owned, broker_qty, product, stats
@@ -3662,6 +3721,7 @@ class Trader:
         )
         return stats
 
+    @serialized_protection
     def run_auto_rearm_protection_tick(self) -> dict:
         """
         Re-arm-only maintenance tick.
@@ -3683,6 +3743,7 @@ class Trader:
         )
         return stats
 
+    @serialized_protection
     def admin_rearm_protection_for_active_trades(self) -> str:
         """
         Admin-triggered OCO re-arm sweep.
@@ -3773,6 +3834,7 @@ class Trader:
             return summary + "\n\n" + "\n".join(details[:25])
         return summary
 
+    @serialized_protection
     def reconcile_trade_symbol(self, symbol: str) -> bool:
         """
         Reconcile a single active-trade symbol against broker positions.
@@ -3795,6 +3857,11 @@ class Trader:
         if self.client is None:
             logger.warning(f"Symbol reconcile skipped for {symbol}: Groww client not initialized.")
             return True
+
+        fallback = self._pf_find(key)
+        if fallback:
+            self._pf_sync(fallback)
+            return key in self._load_active_trades()
 
         try:
             product = self._record_product(rec)
@@ -3933,6 +4000,7 @@ class Trader:
             out = self._refresh_remaining_qty(out)
         return out, False
 
+    @serialized_protection
     def sync_target_progression_for_symbol(self, symbol: str, forced_touch: int = 0) -> str | None:
         """
         Immediate broker-validated progression check for one symbol.
@@ -3940,6 +4008,10 @@ class Trader:
         """
         resolved = self.resolve_active_symbol(symbol)
         if not resolved:
+            return None
+        fallback = self._pf_find(resolved)
+        if fallback:
+            self._pf_sync(fallback)
             return None
         rec = self._get_active_trade_record(resolved)
         if not rec:
@@ -4141,6 +4213,9 @@ class Trader:
         return self.has_open_slice(channel, symbol)
 
     def _retry_protection_for_symbol(self, symbol: str, trade_data: dict | None = None) -> str:
+        fallback = self._pf_find(symbol)
+        if fallback:
+            return self._pf_summary(fallback)
         rec = self._get_active_trade_record(symbol) or {}
         if not rec:
             return f"ℹ️ {symbol}: fill already recorded; no local trade to protect."
@@ -4168,7 +4243,10 @@ class Trader:
         notes: list[str] = []
         if self.client is None or not self.place_entry_orders:
             return notes
+        fallback_states = self._pf_all()
         for symbol, raw in list((self._load_active_trades() or {}).items()):
+            if symbol in fallback_states:
+                continue
             rec = self._normalize_active_trade_record(raw)
             if self._owned_remaining_qty(rec) <= 0:
                 continue
@@ -5772,6 +5850,7 @@ class Trader:
         segment = str(pos.get("segment") or rec.get("segment") or self.SMART_SEGMENT)
         return float(self._fetch_ltp(exchange, broker, segment) or 0.0)
 
+    @serialized_protection
     def sync_single_lot_runner_for_symbol(
         self,
         symbol: str,
@@ -6171,11 +6250,15 @@ class Trader:
             or "not found" in low
         )
 
+    @serialized_protection
     def restore_channel_sl(self, symbol: str, *, source: str) -> str:
         """
         Set broker OCO SL to sl_true (channel source-of-truth).
         If OCO is stale/expired, creates fresh protection via re-arm.
         """
+        fallback = self._pf_find(symbol)
+        if fallback:
+            return self._pf_manage(fallback, {"action": "RESTORE_SL"})
         rec = self._get_active_trade_record(symbol) or {}
         order_ids = self._oco_ids_from_record(rec)
         order_id = order_ids[0] if order_ids else None
@@ -6275,6 +6358,7 @@ class Trader:
             f"{self._ltp_suffix_for_symbol(symbol)}"
         )
 
+    @serialized_protection
     def run_volatility_sl_schedule_tick(
         self,
         *,
@@ -6327,6 +6411,13 @@ class Trader:
 
         for symbol, raw in trades.items():
             rec = self._normalize_active_trade_record(raw)
+            fallback = self._pf_get(symbol)
+            if fallback and fallback.get("identity") == _protection_identity(rec):
+                # Keep linked regular protection active through the opening window.
+                if want_rearm:
+                    with self._pf_channel(symbol):
+                        self._pf_sync(fallback)
+                continue
 
             if want_drop:
                 if not admin_drop and str(rec.get("vol_sl_drop_done_for") or "") == today:
@@ -7999,11 +8090,18 @@ class Trader:
                 f"[STAGE 4] OCO attach failed after fill for {symbol}: {e}. "
                 "Entry stays filled; protection will retry without a new buy."
             )
+            try:
+                existing = self._pf_find(symbol)
+                if existing:
+                    return self._pf_summary(existing)
+            except Exception as lookup_error:
+                logger.warning(f"[PROTECTION] Could not read fallback state for {symbol}: {lookup_error}")
             retry = self._retry_protection_for_symbol(symbol, trade_data)
-            if retry.startswith("🛡️"):
+            if retry.startswith("🛡️") or "Position is not protected" in retry:
                 return retry
             return None
 
+    @serialized_protection
     def _attach_oco_after_buy(
         self,
         trade_data: dict,
@@ -8033,6 +8131,34 @@ class Trader:
         if not plan:
             return None
 
+        existing_fallback = self._pf_find(symbol)
+        if existing_fallback:
+            # An additional fill on an already managed trade needs its own protection.
+            if entry_order_id and str(entry_order_id) not in existing_fallback.setdefault("entry_ids", []):
+                existing_fallback["entry_ids"].append(str(entry_order_id))
+                added = [
+                    {
+                        "qty": int(l["qty"]),
+                        "target_index": int(l.get("target_index") or 1),
+                        "target_signal": float(l["target_signal"]),
+                        "sl": float(broker_sl),
+                    }
+                    for l in plan
+                ]
+                if existing_fallback.get("initialized"):
+                    existing_fallback.setdefault("added_legs", []).extend(added)
+                self._pf_save(existing_fallback)
+                self._pf_sync(existing_fallback)
+            return self._pf_summary(self._pf_get(existing_fallback["key"]))
+
+        if self.protection_mode() == "REGULAR":
+            return self._pf_start(
+                symbol,
+                exchange=exchange,
+                segment=segment,
+                initial_plan=plan,
+            )
+
         created_legs: list[dict] = []
         oco_warnings: list[str] = []
         for leg in plan:
@@ -8046,28 +8172,23 @@ class Trader:
                 f"OCO leg create {symbol}: qty={leg_qty}, target(signal={leg_tgt_signal}, broker={eff_tgt}), "
                 f"sl={broker_sl}"
             )
-            oco_resp = self.client.create_smart_order(
-                smart_order_type=self.client.SMART_ORDER_TYPE_OCO,
-                reference_id=oco_ref,
-                segment=segment,
-                trading_symbol=broker_symbol(symbol),
-                quantity=leg_qty,
-                net_position_quantity=leg_qty,
-                transaction_type="SELL",
-                product_type=product_type,
-                exchange=exchange,
-                duration="DAY",
-                target={
-                    "trigger_price": eff_tgt,
-                    "price": None,
-                    "order_type": "MARKET",
-                },
-                stop_loss={
-                    "trigger_price": float(broker_sl),
-                    "price": float(broker_sl),
-                    "order_type": "SL",
-                },
-            )
+            try:
+                oco_resp = self._create_smart_order_logged(
+                    _source="initial",
+                    **self._pf_oco_request(
+                        oco_ref, segment, symbol, leg_qty, product_type, exchange, eff_tgt, broker_sl
+                    ),
+                )
+                self._pf_check_oco_response(oco_resp)
+            except Exception as oco_error:
+                return self._pf_handle_oco_failure(
+                    symbol,
+                    oco_error,
+                    exchange=exchange,
+                    segment=segment,
+                    initial_plan=plan,
+                    created_legs=created_legs,
+                )
             logger.info(
                 f"OCO leg response {symbol}: ref={oco_ref} target={eff_tgt} sl={broker_sl} "
                 f"resp={(str(oco_resp) or '')[:500]}"
@@ -8099,28 +8220,23 @@ class Trader:
                     logger.warning(f"OCO partial cancel failed for {symbol} id={smart_order_id}: {ce}")
 
                 retry_ref = str(uuid.uuid4())[:15]
-                retry_resp = self.client.create_smart_order(
-                    smart_order_type=self.client.SMART_ORDER_TYPE_OCO,
-                    reference_id=retry_ref,
-                    segment=segment,
-                    trading_symbol=broker_symbol(symbol),
-                    quantity=leg_qty,
-                    net_position_quantity=leg_qty,
-                    transaction_type="SELL",
-                    product_type=product_type,
-                    exchange=exchange,
-                    duration="DAY",
-                    target={
-                        "trigger_price": eff_tgt,
-                        "price": None,
-                        "order_type": "MARKET",
-                    },
-                    stop_loss={
-                        "trigger_price": float(broker_sl),
-                        "price": float(broker_sl),
-                        "order_type": "SL",
-                    },
-                )
+                try:
+                    retry_resp = self._create_smart_order_logged(
+                        _source="initial-verification-retry",
+                        **self._pf_oco_request(
+                            retry_ref, segment, symbol, leg_qty, product_type, exchange, eff_tgt, broker_sl
+                        ),
+                    )
+                    self._pf_check_oco_response(retry_resp)
+                except Exception as oco_error:
+                    return self._pf_handle_oco_failure(
+                        symbol,
+                        oco_error,
+                        exchange=exchange,
+                        segment=segment,
+                        initial_plan=plan,
+                        created_legs=created_legs,
+                    )
                 logger.info(
                     f"OCO leg retry response {symbol}: ref={retry_ref} target={eff_tgt} sl={broker_sl} "
                     f"resp={(str(retry_resp) or '')[:500]}"
@@ -8272,6 +8388,7 @@ class Trader:
             logger.warning(f"[RUNNER] Immediate trail check failed for {symbol}: {e}")
         return out
 
+    @serialized_protection
     def _finalize_option_order(
         self,
         trade_data: dict,
@@ -8410,6 +8527,7 @@ class Trader:
                 reason = "missing/zero target"
         return f"✅ SUCCESS: {action} {symbol} @ {ltp}. (No OCO — {reason}.)"
 
+    @serialized_protection
     def _after_limit_order_filled(
         self,
         trade_data: dict,
@@ -8487,6 +8605,7 @@ class Trader:
             return f"✅ LIMIT BUY filled {symbol} @ ~{ltp}. (No OCO.)"
         return f"✅ LIMIT {action} filled {symbol} @ ~{ltp}."
 
+    @serialized_protection
     def _place_limit_and_queue(
         self,
         trade_data: dict,
@@ -8710,6 +8829,8 @@ class Trader:
                         out.append(skip_reason)
                         continue
                     if self._pending_entry_already_filled(p, str(sym)):
+                        if str(sym) and self._pf_find(str(sym)):
+                            continue
                         out.append(self._retry_protection_for_symbol(str(sym), td))
                         continue
                     if ltp and self._ltp_ready_for_entry(td, ltp):
@@ -9398,6 +9519,7 @@ class Trader:
                 names.append(str(rex.get("trading_symbol") or ""))
         return Config.fno_entry_block_reason(*names, trade_data=td)
 
+    @serialized_protection
     def execute_trade(self, trade_data):
         """
         Main entry point for trade execution.
@@ -9482,6 +9604,9 @@ class Trader:
                             f"Queue id={qid}.{self._ltp_suffix_for_symbol(symbol)}"
                         )
                 rec_active = self._get_active_trade_record(symbol) or {}
+                fallback = self._pf_find(symbol)
+                if fallback:
+                    return self._pf_manage(fallback, trade_data)
                 order_ids = self._oco_ids_from_record(rec_active)
                 order_id = order_ids[0] if order_ids else None
                 no_oco_exit_fallback = False

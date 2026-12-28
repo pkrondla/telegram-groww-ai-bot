@@ -110,12 +110,60 @@ def _wrapped_get(url, *args, **kwargs):
     return _dispatch("get", _orig_get, url, *args, **kwargs)
 
 
+def _capture_response(response, kwargs) -> None:
+    captured = getattr(_thread, "capture", None)
+    if captured is None:
+        return
+    try:
+        headers = kwargs.get("headers") or {}
+        request_id = ""
+        for k, v in dict(headers).items():
+            if str(k).lower() == "x-request-id":
+                request_id = str(v)
+        try:
+            body = response.json()
+        except Exception:
+            body = str(getattr(response, "text", "") or "")[:4000]
+        response_ids = {}
+        for k, v in dict(getattr(response, "headers", {}) or {}).items():
+            if str(k).lower() in ("x-request-id", "x-correlation-id", "x-amzn-trace-id", "traceparent"):
+                response_ids[str(k).lower()] = str(v)
+        captured.append(
+            {
+                "http_status": getattr(response, "status_code", None),
+                "request_id": request_id,
+                "response_ids": response_ids,
+                "response": body,
+            }
+        )
+    except Exception:
+        # Diagnostics must never change the outcome of an order request.
+        pass
+
+
+@contextmanager
+def capture_groww_responses():
+    """Capture HTTP details for one order request on the current thread."""
+    install_requests_egress_patch()
+    previous = getattr(_thread, "capture", None)
+    captured: list[dict] = []
+    _thread.capture = captured
+    try:
+        yield captured
+    finally:
+        _thread.capture = previous
+
+
 def _wrapped_post(url, *args, **kwargs):
-    return _dispatch("post", _orig_post, url, *args, **kwargs)
+    response = _dispatch("post", _orig_post, url, *args, **kwargs)
+    _capture_response(response, kwargs)
+    return response
 
 
 def _wrapped_put(url, *args, **kwargs):
-    return _dispatch("put", _orig_put, url, *args, **kwargs)
+    response = _dispatch("put", _orig_put, url, *args, **kwargs)
+    _capture_response(response, kwargs)
+    return response
 
 
 def install_requests_egress_patch() -> None:

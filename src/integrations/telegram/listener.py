@@ -270,6 +270,7 @@ def _help_command_texts() -> tuple[str, str]:
         "- ACCOUNTS — Groww accounts and whether each is enabled\n"
         "- ACCOUNT ENABLE <ACCOUNT_ID> — trade new signals on this account\n"
         "- ACCOUNT DISABLE <ACCOUNT_ID> — skip new entries; open trades stay managed\n"
+        "- PROTECTION <ACCOUNT_ID> [OCO|REGULAR] — show or set protection for new trades\n"
         "- INVESTMENT / CAPITAL — show per-account capital\n"
         "- INVESTMENT <AMOUNT> — set capital for all accounts (updates .env when present)\n"
         "- INVESTMENT <ACCOUNT_ID> <AMOUNT> — set capital for one account\n\n"
@@ -413,6 +414,42 @@ class BotListener:
                 raise
             except Exception as e:
                 logger.error(f"Pending watcher error: {e}")
+
+    async def _protection_fallback_watcher(self):
+        """Monitor linked regular protection for every account, including disabled ones."""
+        logger.info("Protection fallback watcher started (every 3s).")
+
+        async def run_account(account_id, rt, market_open):
+            try:
+                if market_open:
+                    await asyncio.to_thread(rt.trader.monitor_protection_fallbacks)
+                alerts = await asyncio.to_thread(rt.trader.drain_protection_alerts)
+                for index, alert in enumerate(alerts):
+                    try:
+                        await self.notifier.send(alert)
+                    except Exception:
+                        await asyncio.to_thread(rt.trader.requeue_protection_alerts, alerts[index:])
+                        raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[PROTECTION][{account_id}] Watcher error: {exc}")
+
+        while not self._stop.is_set():
+            try:
+                market_open = self._is_broker_window_open_ist()
+                await asyncio.gather(
+                    *(
+                        run_account(account_id, rt, market_open)
+                        for account_id, rt in self.multi_account.runtimes().items()
+                    )
+                )
+                await asyncio.sleep(3)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"Protection fallback watcher error: {exc}")
+                await asyncio.sleep(3)
 
     async def _scheduled_alerts(self):
         ist = pytz.timezone("Asia/Kolkata")
@@ -880,6 +917,11 @@ class BotListener:
             return "investment_status"
         if t in ("ACCOUNTS", "ACCOUNT", "ACCOUNT STATUS", "GROWW ACCOUNTS"):
             return "accounts_status"
+        m_protection = re.fullmatch(
+            r"PROTECTION\s+([A-Z0-9_-]+)(?:\s+(OCO|REGULAR))?", t
+        )
+        if m_protection:
+            return f"protection_mode:{m_protection.group(1)}:{m_protection.group(2) or ''}"
         m_account_toggle = re.fullmatch(
             r"(?:ACCOUNT|ACCOUNTS|GROWW ACCOUNT)\s+(ENABLE|DISABLE|ON|OFF)\s+([A-Z0-9_-]+)",
             t,
@@ -1209,6 +1251,25 @@ class BotListener:
             await self.notifier.send(self.multi_account.investment_summary())
         elif command == "accounts_status":
             await self.notifier.send(self.multi_account.accounts_summary())
+        elif command.startswith("protection_mode:"):
+            _, account_id, mode = command.split(":", 2)
+            rt = next(
+                (
+                    runtime
+                    for aid, runtime in self.multi_account.runtimes().items()
+                    if str(aid).upper() == account_id.upper()
+                ),
+                None,
+            )
+            if rt is None:
+                await self.notifier.send(f"Unknown account: {account_id}")
+                return
+            if mode:
+                msg = await asyncio.to_thread(rt.trader.set_protection_mode, mode)
+            else:
+                current_mode = await asyncio.to_thread(rt.trader.protection_mode)
+                msg = f"[{rt.trader.account_id}] Protection mode for new trades: {current_mode}"
+            await self.notifier.send(msg)
         elif command.startswith("account_enable:") or command.startswith("account_disable:"):
             account_id = command.split(":", 1)[1].strip()
             enabled = command.startswith("account_enable:")
@@ -2299,6 +2360,7 @@ class BotListener:
             asyncio.create_task(self._management_queue_watcher()),
             asyncio.create_task(self._single_lot_trail_watcher()),
             asyncio.create_task(self._active_trade_reconciler()),
+            asyncio.create_task(self._protection_fallback_watcher()),
             asyncio.create_task(self._auto_rearm_scheduler()),
             asyncio.create_task(self._groww_auth_watcher()),
             asyncio.create_task(self._bot_command_poller()),

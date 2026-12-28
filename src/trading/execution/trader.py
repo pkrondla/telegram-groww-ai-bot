@@ -45,7 +45,17 @@ from src.trading.execution.protection_fallback import (
 )
 
 
-class Trader(ProtectionFallbackMixin):
+from src.trading.execution.split_protection import (
+    SplitProtectionMixin,
+    current_split_id,
+    fill_missing as fill_split_missing,
+    get_levels as get_split_levels,
+    merge_entry_data,
+    split_entry_context,
+)
+
+
+class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
     """
     Handles order execution, instrument lookup, and local state management for Groww.
 
@@ -4223,6 +4233,8 @@ class Trader(ProtectionFallbackMixin):
         if oco_ids:
             return f"ℹ️ {symbol}: entry already filled and OCO is attached."
         td = dict(trade_data or {})
+        if td.get("split_signal_id"):
+            merge_entry_data(td)
         if float(self._num_or(td.get("stop_loss"), rec.get("stop_loss")) or 0) <= 0:
             return f"ℹ️ {symbol}: entry already filled; SL is 0 so OCO is not required."
         if not self.client:
@@ -4972,6 +4984,7 @@ class Trader(ProtectionFallbackMixin):
     ):
         trades = self._load_active_trades()
         key = self._lookup_key(symbol, trades) or self._storage_key_for_new(symbol)
+        split_new_record = key not in trades
         current = self._normalize_active_trade_record(trades.get(key))
         incoming_entry_id = str(entry_order_id or "").strip()
         existing_remaining = int(current.get("remaining_qty") or current.get("entry_qty") or 0)
@@ -5179,6 +5192,12 @@ class Trader(ProtectionFallbackMixin):
             current["fsm_state"] = TradeState.ACTIVE.value
         current["signal_channel_id"] = channel_id_of(key) if is_book_key(key) else self.current_signal_channel()
         current["trading_symbol"] = broker_symbol(symbol)
+        split_id = current_split_id(self)
+        if split_id and (split_new_record or str(current.get("split_signal_id") or "") == split_id):
+            current["split_signal_id"] = split_id
+            split_levels = get_split_levels(split_id)
+            if split_levels and int(current.get("split_applied_version") or 0) < int(split_levels["version"]):
+                fill_split_missing(current, split_levels, active=True)
         self._upsert_slice(key, current)
 
     def _remove_active_trade(self, symbol):
@@ -7073,6 +7092,9 @@ class Trader(ProtectionFallbackMixin):
         return db.get_pending_entries(account_id=self.account_id)
 
     def _save_pending(self, items: list) -> None:
+        for item in items or []:
+            if isinstance(item, dict) and isinstance(item.get("trade_data"), dict):
+                merge_entry_data(item["trade_data"])
         db.replace_pending_entries(items, account_id=self.account_id)
 
     def _append_pending(self, item):
@@ -8102,6 +8124,7 @@ class Trader(ProtectionFallbackMixin):
             return None
 
     @serialized_protection
+    @split_entry_context
     def _attach_oco_after_buy(
         self,
         trade_data: dict,
@@ -8389,6 +8412,7 @@ class Trader(ProtectionFallbackMixin):
         return out
 
     @serialized_protection
+    @split_entry_context
     def _finalize_option_order(
         self,
         trade_data: dict,
@@ -8528,6 +8552,7 @@ class Trader(ProtectionFallbackMixin):
         return f"✅ SUCCESS: {action} {symbol} @ {ltp}. (No OCO — {reason}.)"
 
     @serialized_protection
+    @split_entry_context
     def _after_limit_order_filled(
         self,
         trade_data: dict,
@@ -8606,6 +8631,7 @@ class Trader(ProtectionFallbackMixin):
         return f"✅ LIMIT {action} filled {symbol} @ ~{ltp}."
 
     @serialized_protection
+    @split_entry_context
     def _place_limit_and_queue(
         self,
         trade_data: dict,
@@ -8734,6 +8760,8 @@ class Trader(ProtectionFallbackMixin):
         now = time.time()
         kept = []
         for p in items:
+            if isinstance(p, dict) and isinstance(p.get("trade_data"), dict):
+                merge_entry_data(p["trade_data"])
             try:
                 pending_channel = int(
                     (p or {}).get("signal_channel_id")
@@ -8934,6 +8962,7 @@ class Trader(ProtectionFallbackMixin):
             self._save_pending(kept_still + newcomers)
         return out
 
+    @split_entry_context
     def _queue_single(
         self,
         trade_data: dict,
@@ -9313,6 +9342,7 @@ class Trader(ProtectionFallbackMixin):
 
         lot_size = self._extract_lot_size(instrument)
         trade_data["lot_size"] = lot_size or trade_data.get("lot_size") or 0
+        merge_entry_data(trade_data)
         trade_data["quantity"] = self._compute_order_quantity(trade_data, instrument=instrument)
 
         logger.info(f"[STAGE 4] Instrument resolved: {found_symbol} | exchange={exchange} segment={segment}")
@@ -9342,6 +9372,7 @@ class Trader(ProtectionFallbackMixin):
             logger.info(
                 f"[STAGE 4] Re-entry replaced pending setup for {found_symbol} on channel {channel_id}."
             )
+        merge_entry_data(trade_data)
         low, high = trade_data.get("entry_range", [0, 0])
         logger.info(f"[STAGE 4] LTP={ltp} | entry_range={low}-{high}")
 
@@ -9520,6 +9551,7 @@ class Trader(ProtectionFallbackMixin):
         return Config.fno_entry_block_reason(*names, trade_data=td)
 
     @serialized_protection
+    @split_entry_context
     def execute_trade(self, trade_data):
         """
         Main entry point for trade execution.

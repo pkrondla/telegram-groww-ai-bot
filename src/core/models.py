@@ -83,6 +83,7 @@ class TradeSignal:
     entry_style: str = ""
     trail_policy: bool = False
     reentry: bool = False
+    split_signal_id: str = ""
 
     # Parser metadata
     raw_child_text: str = ""
@@ -226,4 +227,5 @@ class TradeSignal:
             "reentry": bool(self.reentry),
             "raw_child_text": str(self.raw_child_text or ""),
             "raw_parent_text": str(self.raw_parent_text or ""),
+            **({"split_signal_id": self.split_signal_id} if self.split_signal_id else {}),
         }

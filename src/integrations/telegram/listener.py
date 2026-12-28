@@ -14,6 +14,16 @@ from src.core.logger import logger, redact_secrets
 from src.trading.execution.book_key import broker_symbol, channel_id_of, is_book_key
 from src.trading.reference.option_symbols import is_index_fno
 from src.integrations.ai.assistant import Assistant
+from src.integrations.telegram.split_signals import (
+    SplitSignalCoordinator,
+    current_message as current_split_message,
+    is_barrier,
+    looks_like_buy_candidate,
+    merge_into_signal,
+    parse_protection_levels,
+    track_listener_message,
+)
+from src.trading.execution.split_protection import publish_levels
 from src.trading.execution.multi_account_manager import MultiAccountExecutionManager
 from src.integrations.telegram.notifier import Notifier
 from src.integrations.telegram.session import BusyTimeoutSQLiteSession
@@ -39,6 +49,7 @@ class _CatchupEvent:
         self.is_channel = True
         self.chat = None
         self.via_bot_id = getattr(message, "via_bot_id", None)
+        self.date = getattr(message, "date", None)
 
     async def get_reply_message(self):
         getter = getattr(self._message, "get_reply_message", None)
@@ -1803,6 +1814,97 @@ class BotListener:
     # Main signal handler
     # ------------------------------------------------------------------
 
+    def _split_coordinator(self) -> SplitSignalCoordinator:
+        coordinator = getattr(self, "_split_signals", None)
+        if coordinator is None:
+            coordinator = SplitSignalCoordinator()
+            self._split_signals = coordinator
+        return coordinator
+
+    async def _apply_late_split_levels(self, channel_id: int, entry) -> None:
+        async with entry.lock:
+            if not entry.late:
+                return
+            entry.late = False
+            publish_levels(entry.id, entry.stop_loss, entry.targets)
+
+            def apply_all() -> dict[str, str]:
+                from concurrent.futures import ThreadPoolExecutor
+
+                runtimes = getattr(self.multi_account, "runtimes", None)
+                if not callable(runtimes):
+                    return {}
+
+                def one(item):
+                    account_id, rt = item
+                    try:
+                        result = rt.trader.apply_split_protection(entry.id, channel_id)
+                    except Exception as exc:
+                        logger.error(
+                            f"[SPLIT][{account_id}] Failed to apply protection: {exc}",
+                            exc_info=True,
+                        )
+                        result = (
+                            f"⚠️ Position protection could not be updated for "
+                            f"{entry.signal.trading_symbol}: {exc}. Check Groww."
+                        )
+                    return account_id, result
+
+                items = list(runtimes().items())
+                if not items:
+                    return {}
+                with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+                    return {
+                        account_id: str(result)
+                        for account_id, result in pool.map(one, items)
+                        if result
+                    }
+
+            results = await asyncio.to_thread(apply_all)
+            if results:
+                for account_id, msg in results.items():
+                    logger.info(f"[SPLIT][{account_id}] RESULT: {msg}")
+                await self.notifier.send_signal_result(
+                    "TRAIL_SL",
+                    entry.signal.trading_symbol,
+                    self._format_multi_results("Protection from separate channel message", results),
+                )
+
+    async def _handle_split_levels(self, channel_id: int, fragment) -> bool:
+        """Return True when the standalone levels belong to a nearby buy."""
+        coordinator = self._split_coordinator()
+        neighbors = coordinator.neighbors(channel_id, fragment)
+        waiting = [entry.parsed.wait() for entry in neighbors if not entry.parsed.is_set()]
+        if waiting:
+            try:
+                await asyncio.wait_for(asyncio.gather(*waiting), timeout=15)
+            except asyncio.TimeoutError:
+                logger.warning("[SPLIT] Timed out waiting for nearby buy signal parsing.")
+
+        if fragment.owner is not None:
+            return True
+
+        entry = coordinator.choose(channel_id, fragment)
+        if entry is None:
+            return False
+        if not coordinator.attach(entry, fragment):
+            return False
+
+        logger.info(
+            f"[SPLIT] Combined protection levels with BUY {entry.signal.trading_symbol} "
+            f"on channel {channel_id}: sl={fragment.levels.stop_loss:g} "
+            f"targets={fragment.levels.targets}"
+        )
+        if entry.dispatched:
+            # Publish immediately so an entry still resolving its instrument can
+            # include these levels before placing the order or its protection.
+            publish_levels(entry.id, entry.stop_loss, entry.targets)
+            entry.late = True
+            if entry.finished:
+                await self._apply_late_split_levels(channel_id, entry)
+        return True
+
+    @track_listener_message
     async def _handle_message(self, event):
         child_text = str(event.raw_text or "")
         parent_text = ""
@@ -1895,6 +1997,22 @@ class BotListener:
         ):
             return
 
+        # Register before any await so concurrent channel messages can be paired
+        # in arrival order.
+        split_entry = None
+        split_fragment = None
+        coordinator = self._split_coordinator()
+        levels = None if event.is_reply else parse_protection_levels(child_text)
+        if levels is not None:
+            split_fragment = coordinator.add_fragment(event, levels)
+        elif is_barrier(child_text):
+            coordinator.add_entry(event, eligible=False, barrier=True)
+        elif looks_like_buy_candidate(child_text):
+            split_entry = coordinator.add_entry(event, eligible=not bool(event.is_reply))
+            holder = current_split_message.get()
+            if holder is not None:
+                holder.append(split_entry)
+
         # Forward signal text to the alerts channel. Skip when both ids match,
         # otherwise the copy would be posted back into the source channel.
         if should_forward_signal_message(event.chat_id, Config.alerts_chat_id()):
@@ -1938,6 +2056,18 @@ class BotListener:
         except Exception as trail_err:
             logger.warning(f"[RUNNER] Immediate channel trail check failed: {trail_err}")
 
+        if split_fragment is not None:
+            if await self._handle_split_levels(chat_id, split_fragment):
+                logger.info("─" * 60)
+                return
+            if split_fragment.levels.combined:
+                logger.info(
+                    f"[SPLIT] Stored standalone protection levels for channel {chat_id}; "
+                    "waiting for a nearby buy signal."
+                )
+                logger.info("─" * 60)
+                return
+
         # --- Stage 2: AI Parser (off event loop — OpenAI call can take 1-3s) ---
         signal = await asyncio.to_thread(
             self.assistant.parse_signal_as_event,
@@ -1948,6 +2078,30 @@ class BotListener:
                 "full_text": raw_text,
             },
         )
+
+        if split_fragment is not None:
+            # Preserve existing handling of standalone updates. If the parser
+            # ignored one, retain it for a nearby buy.
+            if split_fragment.owner is not None:
+                logger.info("[SPLIT] Standalone level was already combined with a buy signal.")
+                return
+            if signal:
+                split_fragment.discarded = True
+            else:
+                if await self._handle_split_levels(chat_id, split_fragment):
+                    return
+
+        if split_entry is not None:
+            split_entry.signal = signal
+            split_entry.valid = bool(
+                signal and not signal.is_spread and str(signal.action).upper() == "BUY"
+            )
+            if split_entry.valid and split_entry.eligible:
+                signal.split_signal_id = split_entry.id
+                coordinator.attach_waiting(chat_id, split_entry)
+            elif signal and str(signal.action).upper() in ("SELL", "SPREAD", "EXIT_ALL", "CANCEL_PENDING"):
+                split_entry.barrier = True
+            split_entry.parsed.set()
 
         if not signal:
             logger.info("[STAGE 2] Parser returned no signal — message ignored.")
@@ -1984,6 +2138,15 @@ class BotListener:
                 )
         signal.signal_channel_id = int(event.chat_id)
 
+        if split_entry is not None and split_entry.valid and split_entry.eligible:
+            if merge_into_signal(split_entry):
+                logger.info(
+                    f"[SPLIT] BUY {signal.trading_symbol} includes protection from a separate "
+                    f"message: sl={signal.stop_loss:g} targets={signal.targets or [signal.target]}"
+                )
+            # No await occurs between this merge and marking the entry dispatched.
+            split_entry.dispatched = True
+
         if signal.is_spread:
             symbol_summary = ", ".join(f"{l.action} {l.trading_symbol}" for l in signal.legs)
             logger.info(f"[STAGE 2] Signal: SPREAD ({len(signal.legs)} legs) {symbol_summary}")
@@ -1999,11 +2162,17 @@ class BotListener:
         symbol = ", ".join(leg.trading_symbol for leg in signal.legs) if signal.is_spread else signal.trading_symbol
         raw_sid = f"{event.chat_id}:{getattr(event, 'id', '')}:{signal.action}:{symbol}"
         signal_id = hashlib.sha1(raw_sid.encode("utf-8")).hexdigest()[:20]
-        account_results = await asyncio.to_thread(
-            self.multi_account.process_signal,
-            signal,
-            signal_id=signal_id,
-        )
+        try:
+            account_results = await asyncio.to_thread(
+                self.multi_account.process_signal,
+                signal,
+                signal_id=signal_id,
+            )
+        finally:
+            if split_entry is not None and split_entry.dispatched:
+                split_entry.finished = True
+                if split_entry.late:
+                    await self._apply_late_split_levels(chat_id, split_entry)
 
         # --- Stage 4: Notify ---
         if account_results:

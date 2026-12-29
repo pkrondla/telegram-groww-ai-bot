@@ -161,6 +161,127 @@ class TestReentryRevisionParser(unittest.TestCase):
         self.assertEqual(float(parsed["target"]), 55.0)
         self.assertEqual(list(parsed.get("targets") or []), [55.0, 80.0, 120.0])
 
+    @patch.object(Assistant, "_today_ist", return_value=datetime.date(2026, 12, 29))
+    @patch.object(Assistant, "_now_ist")
+    def test_again_focus_buy_above_uses_child_levels(self, mock_now, _mock_today):
+        mock_now.return_value = datetime.datetime(2026, 12, 29, 14, 8, tzinfo=Assistant._IST_TZ)
+        a = Assistant()
+        a._llm_parse_forced = MagicMock(
+            return_value={
+                "is_trade": True,
+                "action": "EXTEND_RANGE",
+                "official_symbol": "BANKNIFTY",
+                "stock": "BANKNIFTY",
+                "strike": "62600",
+                "option_type": "CE",
+                "expiry_day": "01",
+                "expiry_month": "DEC",
+                "expiry_year": "2026",
+                "entry_range": [260.0, 290.0],
+                "stop_loss": 220.0,
+                "target": 310.0,
+            }
+        )
+        parent = (
+            "Banknifty  62600 CE\n\n"
+            "Buy above  260\n\n"
+            "TARGET: 280/360/420\n"
+            "SL: 220"
+        )
+        child = "AGAIN FOCUS FROM BUY ABOVE 290 TGT 310 / 350/430 SL 250"
+        parsed = a.parse_signal(
+            {
+                "is_reply": True,
+                "parent_text": parent,
+                "child_text": child,
+                "full_text": f"[CONTEXT: {parent}] {child}",
+            }
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["action"], "BUY")
+        self.assertTrue(parsed.get("reentry"))
+        self.assertEqual(float(parsed["buy_range_min"]), 290.0)
+        self.assertEqual(float(parsed["buy_range_max"]), 290.0)
+        self.assertEqual(float(parsed["stop_loss"]), 250.0)
+        self.assertEqual(float(parsed["target"]), 310.0)
+        self.assertEqual(list(parsed.get("targets") or []), [310.0, 350.0, 430.0])
+        self.assertEqual(parsed["entry_style"], "BREAKOUT")
+        self.assertIn("62600CE", str(parsed.get("trading_symbol") or parsed.get("stock") or ""))
+
+    def test_revised_setup_reply_is_not_range_extend_or_recap(self):
+        a = Assistant()
+        self.assertTrue(
+            a._is_revised_setup_reply(
+                "AGAIN FOCUS FROM BUY ABOVE 290 TGT 310 / 350/430 SL 250"
+            )
+        )
+        self.assertFalse(a._is_revised_setup_reply("CAN BUY TILL 290"))
+        self.assertFalse(a._is_revised_setup_reply("155 to 180"))
+        self.assertFalse(
+            a._is_revised_setup_reply("keep watching this if it goes above 150")
+        )
+
+    def test_recap_or_negated_buy_reply_does_not_trade(self):
+        parent = "Banknifty  62600 CE\n\nBuy above  260\n\nTARGET: 280/360/420\nSL: 220"
+        for child in (
+            "Buy 260 now 310",
+            "BUY 260 to 310 +50 points",
+            "Buy above 260 given, now 330 running",
+            "Our buy above 260 call made high of 345",
+            "Dont buy above 290",
+            "Don't buy above 290 TGT 310/350 SL 250",
+            "focus from tomorrow on banknifty",
+        ):
+            with self.subTest(child=child):
+                a = Assistant()
+                a._llm_parse_forced = MagicMock(return_value=dict(LLM_PARENT_LEVELS))
+                a._call_openai = MagicMock(return_value={"is_trade": False})
+                parsed = a.parse_signal(
+                    {
+                        "is_reply": True,
+                        "parent_text": parent,
+                        "child_text": child,
+                        "full_text": f"[CONTEXT: {parent}] {child}",
+                    }
+                )
+                self.assertIsNone(parsed)
+
+    @patch.object(Assistant, "_today_ist", return_value=datetime.date(2026, 12, 29))
+    @patch.object(Assistant, "_now_ist")
+    def test_standalone_fresh_buy_is_not_marked_reentry(self, mock_now, _mock_today):
+        mock_now.return_value = datetime.datetime(2026, 12, 29, 14, 8, tzinfo=Assistant._IST_TZ)
+        a = Assistant()
+        a._call_openai = MagicMock(
+            return_value={
+                "is_trade": True,
+                "action": "BUY",
+                "official_symbol": "BANKNIFTY",
+                "stock": "BANKNIFTY",
+                "strike": "62600",
+                "option_type": "CE",
+                "expiry_day": "01",
+                "expiry_month": "DEC",
+                "expiry_year": "2026",
+                "entry_range": [260.0, 260.0],
+                "stop_loss": 220.0,
+                "target": 280.0,
+            }
+        )
+        text = (
+            "Banknifty  62600 CE\n\n"
+            "Buy above  260\n\n"
+            "TARGET: 280/360/420\n"
+            "SL: 220"
+        )
+        parsed = a.parse_signal(
+            {"is_reply": False, "parent_text": "", "child_text": text, "full_text": text}
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["action"], "BUY")
+        self.assertFalse(parsed.get("reentry"))
+        self.assertEqual(float(parsed["buy_range_min"]), 260.0)
+        self.assertEqual(float(parsed["stop_loss"]), 220.0)
+
     @patch.object(Assistant, "_today_ist", return_value=datetime.date(2026, 12, 25))
     @patch.object(Assistant, "_now_ist")
     def test_same_level_reentry_still_inherits_parent_exits(self, mock_now, _mock_today):

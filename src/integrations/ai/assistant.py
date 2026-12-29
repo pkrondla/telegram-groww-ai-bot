@@ -715,6 +715,31 @@ class Assistant:
             return False
         return any(phrase in n for phrase in cls._REENTRY_PHRASES)
 
+    def _is_revised_setup_reply(self, text: str) -> bool:
+        """
+        True for a re-entry phrase, or a reply that states a complete new setup.
+
+        Without a re-entry phrase, the reply must carry its own buy price, SL and
+        target. A buy price alone is often a recap ("Buy 260 now 310"), so those
+        replies are left to the LLM.
+        """
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        if self._detect_range_extend(raw) is not None:
+            return False
+        if self._detect_forced_intent(raw, raw):
+            return False
+        if self._is_reentry_instruction(raw):
+            return True
+        if re.search(r"\b(?:DON\s?T|DO NOT|NOT|NO|NEVER|AVOID)\s+BUY\b", self._normalize_for_match(raw)):
+            return False
+        return bool(
+            re.search(r"\bBUY\s+(?:ABOVE\s+)?\d", raw, re.IGNORECASE)
+            and self._extract_signal_stop_loss(raw)
+            and self._extract_signal_targets(raw)
+        )
+
     @classmethod
     def _is_cancel_pending_instruction(cls, text: str) -> bool:
         """Channel asked to skip a setup that may still be waiting for the trigger."""
@@ -2068,6 +2093,81 @@ Rules:
         text = str(message or "")
         return text, "", False, text
 
+    def _finalize_revised_buy(
+        self,
+        *,
+        text: str,
+        parent_src: str,
+        tail: str,
+        child_text: str,
+    ) -> dict | None:
+        """Build a BUY re-entry from a reply that restates child levels."""
+        data = self._llm_parse_forced(
+            text,
+            "BUY",
+            parent_text=parent_src,
+            child_text=tail or child_text,
+            is_reply=True,
+        )
+        if not (data and (data.get("is_trade") or self._has_symbol_fields(data))):
+            contract = self._parent_contract(parent_src)
+            if contract:
+                data = dict(contract, is_trade=True, stop_loss=0, entry_range=[0, 0], target=0)
+                if data.get("expiry_format") == "monthly":
+                    data["expiry_day"] = "01"
+        if not (data and (data.get("is_trade") or self._has_symbol_fields(data))):
+            return None
+
+        data = dict(data)
+        data["is_trade"] = True
+        data["action"] = "BUY"
+        child_price = self._extract_reentry_price(tail) or self._extract_breakout_trigger(tail)
+        if child_price and child_price > 0:
+            data["entry_range"] = [float(child_price), float(child_price)]
+        elif not self._valid_entry_range(data):
+            parent_price = self._extract_reentry_price(parent_src)
+            parent_trigger = self._extract_breakout_trigger(parent_src)
+            parent_range = self._extract_stated_entry_range(parent_src)
+            if parent_range:
+                data["entry_range"] = [float(parent_range[0]), float(parent_range[1])]
+            elif parent_trigger:
+                data["entry_range"] = [float(parent_trigger), float(parent_trigger)]
+            elif parent_price:
+                data["entry_range"] = [float(parent_price), float(parent_price)]
+        repair_source = "\n".join(
+            [str(parent_src or ""), str(tail or child_text or "")]
+        )
+        data = self._repair_breakout_entry_range(data, tail or child_text or repair_source)
+        if not self._valid_entry_range(data):
+            data = self._repair_breakout_entry_range(data, parent_src)
+        data = self._repair_buy_stop_loss(data, repair_source)
+        data = self._apply_revised_entry_levels(
+            data,
+            revision_text=tail or child_text,
+            fallback_text=parent_src,
+        )
+        data = self._repair_undated_index_expiry(data, repair_source)
+        data = self._repair_index_expiry_year(data)
+        data, reason = self._validate_intent(
+            data,
+            child_text=tail or child_text,
+            parent_text=parent_src,
+            is_reply=True,
+            forced_action="BUY",
+        )
+        if not data:
+            logger.info(f"[STAGE 2] Re-entry BUY rejected by validator: {reason}")
+            return None
+        data = self._apply_alias_to_data(data)
+        data = self._apply_symbol_factory(data)
+        data = self._apply_entry_style(data, repair_source)
+        logger.info(
+            f"[STAGE 2] Signal ready: BUY re-entry {data.get('stock')} "
+            f"@ {data.get('buy_range_min')}-{data.get('buy_range_max')} "
+            f"sl={data.get('stop_loss')} tgt={data.get('target')}"
+        )
+        return data
+
     def parse_signal(self, message):
         """
         Takes a raw Telegram message and returns a structured dictionary if it's a trade.
@@ -2401,70 +2501,20 @@ Rules:
                     logger.info("[STAGE 2] UPDATE_TGT: could not resolve instrument from parent — ignoring.")
                     return None
 
-        # Re-entry replies ("Above 505 again take new entry", "we again buy in same level")
-        # reuse the parent instrument. Child entry / SL / targets replace the original setup.
-        if has_context and tail.strip() and self._is_reentry_instruction(tail):
-            if self._detect_range_extend(tail) is None and not self._detect_forced_intent(tail, tail):
-                logger.info("[STAGE 2] Deterministic intent: BUY (re-entry reply).")
-                data = self._llm_parse_forced(
-                    text,
-                    "BUY",
-                    parent_text=context_inner or parent_text,
-                    child_text=tail or child_text,
-                    is_reply=has_context,
-                )
-                if data and (data.get("is_trade") or self._has_symbol_fields(data)):
-                    data["is_trade"] = True
-                    data["action"] = "BUY"
-                    parent_src = context_inner or parent_text
-                    child_price = self._extract_reentry_price(tail) or self._extract_breakout_trigger(tail)
-                    if child_price and child_price > 0:
-                        data["entry_range"] = [float(child_price), float(child_price)]
-                    elif not self._valid_entry_range(data):
-                        parent_price = self._extract_reentry_price(parent_src)
-                        parent_trigger = self._extract_breakout_trigger(parent_src)
-                        parent_range = self._extract_stated_entry_range(parent_src)
-                        if parent_range:
-                            data["entry_range"] = [float(parent_range[0]), float(parent_range[1])]
-                        elif parent_trigger:
-                            data["entry_range"] = [float(parent_trigger), float(parent_trigger)]
-                        elif parent_price:
-                            data["entry_range"] = [float(parent_price), float(parent_price)]
-                    repair_source = "\n".join(
-                        [str(parent_src or ""), str(tail or child_text or "")]
-                    )
-                    data = self._repair_breakout_entry_range(data, tail or child_text or repair_source)
-                    if not self._valid_entry_range(data):
-                        data = self._repair_breakout_entry_range(data, parent_src)
-                    data = self._repair_buy_stop_loss(data, repair_source)
-                    data = self._apply_revised_entry_levels(
-                        data,
-                        revision_text=tail or child_text,
-                        fallback_text=parent_src,
-                    )
-                    data = self._repair_undated_index_expiry(data, repair_source)
-                    data = self._repair_index_expiry_year(data)
-                    data, reason = self._validate_intent(
-                        data,
-                        child_text=tail or child_text,
-                        parent_text=parent_src,
-                        is_reply=True,
-                        forced_action="BUY",
-                    )
-                    if not data:
-                        logger.info(f"[STAGE 2] Re-entry BUY rejected by validator: {reason}")
-                        return None
-                    data = self._apply_alias_to_data(data)
-                    data = self._apply_symbol_factory(data)
-                    data = self._apply_entry_style(data, repair_source)
-                    logger.info(
-                        f"[STAGE 2] Signal ready: BUY re-entry {data.get('stock')} "
-                        f"@ {data.get('buy_range_min')}-{data.get('buy_range_max')} "
-                        f"sl={data.get('stop_loss')} tgt={data.get('target')}"
-                    )
-                    return data
-                logger.info("[STAGE 2] Re-entry: could not resolve instrument from parent — ignoring.")
-                return None
+        # Re-entry / revised-setup replies reuse the parent instrument.
+        # Child entry / SL / targets replace the original setup.
+        if has_context and tail.strip() and self._is_revised_setup_reply(tail):
+            logger.info("[STAGE 2] Deterministic intent: BUY (re-entry / revised setup reply).")
+            revised = self._finalize_revised_buy(
+                text=text,
+                parent_src=context_inner or parent_text,
+                tail=tail,
+                child_text=child_text,
+            )
+            if revised:
+                return revised
+            logger.info("[STAGE 2] Re-entry: could not resolve instrument from parent — ignoring.")
+            return None
 
         # Range-extension detection: must be a reply and tail must match a known phrase.
         # This runs BEFORE exit/trail detection to prevent misclassification as TRAIL_SL.
@@ -2876,6 +2926,8 @@ action:
                       ACCEPTABLE TILL X, VALID UPTO X. The price X becomes the new entry_range max.
                       CRITICAL: do NOT classify these as TRAIL_SL. The price is an entry ceiling,
                       not a stop loss. Set entry_range = [original_min, X], stop_loss = original SL.
+                      CRITICAL: a reply that gives a new BUY ABOVE X with its own SL and targets
+                      is a revised BUY / re-entry, not EXTEND_RANGE. Use the child entry, SL, and targets.
   - "UPDATE_TGT"  — change the profit target for an existing trade. Triggered by replies like:
                       CHANGE T1 TO X, TARGET X, CHANGE TARGET X, UPDATE TGT TO X, NEW TARGET X, T1 TO X,
                       REVISE TARGET X. Extract the new target price into the target field.

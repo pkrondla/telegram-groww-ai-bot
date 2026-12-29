@@ -45,6 +45,15 @@ def publish_levels(split_id: str, stop_loss: float, targets: list[float]) -> Non
             current["updated"] = now
 
 
+def publish_trigger(split_id: str) -> None:
+    """Remember a separate 'wait for trigger' message for one entry."""
+    publish_levels(split_id, 0.0, [])
+    with _LOCK:
+        current = _LEVELS.get(split_id)
+        if current is not None:
+            current["trigger"] = True
+
+
 def get_levels(split_id: str) -> dict | None:
     if not split_id:
         return None
@@ -80,6 +89,9 @@ def merge_entry_data(trade_data: dict) -> None:
     levels = get_levels(split_id)
     if not levels:
         return
+    if levels.get("trigger") and not trade_data.get("trigger_hint_seen"):
+        trade_data["trigger_hint_seen"] = True
+        trade_data["late_trigger"] = True
     applied = int(trade_data.get("split_applied_version") or 0)
     if applied >= int(levels["version"]):
         return

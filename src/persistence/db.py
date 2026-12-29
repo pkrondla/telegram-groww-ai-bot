@@ -22,6 +22,7 @@ renames the JSON files to *.migrated so the bot never reads them again.
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -187,6 +188,15 @@ _MIGRATIONS = [
 ]
 
 
+def _locked_read(fn):
+    """Account threads share one connection, so reads take the same lock as writes."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class Database:
     """Thread-safe SQLite wrapper. Use the module-level `db` singleton."""
 
@@ -195,7 +205,7 @@ class Database:
         parent = Path(self._path).parent
         if str(parent) not in ("", "."):
             parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cleanup_stale_journal_files()
         is_new = not os.path.exists(self._path)
         timeout_sec = max(1, int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "30000")) // 1000)
@@ -462,6 +472,7 @@ class Database:
         payload["trading_symbol"] = broker
         return int(channel_id), broker, payload
 
+    @_locked_read
     def get_active_trades(self, account_id: str) -> dict:
         rows = self._conn.execute(
             "SELECT channel_id, symbol, data FROM active_trades WHERE account_id=?",
@@ -555,6 +566,7 @@ class Database:
     # Pending entries
     # ------------------------------------------------------------------
 
+    @_locked_read
     def get_pending_entries(self, account_id: str) -> list:
         rows = self._conn.execute(
             "SELECT data FROM pending_entries WHERE account_id=? ORDER BY id",
@@ -577,6 +589,7 @@ class Database:
     # Pending management
     # ------------------------------------------------------------------
 
+    @_locked_read
     def get_pending_management(self, account_id: str) -> list:
         rows = self._conn.execute(
             "SELECT data FROM pending_management WHERE account_id=? ORDER BY id",
@@ -713,6 +726,7 @@ class Database:
             )
             self._conn.commit()
 
+    @_locked_read
     def get_leg_exits_for_date(self, account_id: str, date_iso: str) -> list[dict]:
         rows = self._conn.execute(
             f"SELECT {self._LEG_EXIT_SELECT_COLUMNS} FROM leg_exits "
@@ -721,6 +735,7 @@ class Database:
         ).fetchall()
         return [self._leg_exit_row_to_dict(r) for r in rows]
 
+    @_locked_read
     def get_leg_exits_for_range(
         self, account_id: str, start_date: str, end_date: str
     ) -> list[dict]:
@@ -733,6 +748,7 @@ class Database:
         ).fetchall()
         return [self._leg_exit_row_to_dict(r) for r in rows]
 
+    @_locked_read
     def get_leg_exits_for_symbol(self, account_id: str, symbol: str) -> list[dict]:
         rows = self._conn.execute(
             f"SELECT {self._LEG_EXIT_SELECT_COLUMNS} FROM leg_exits "
@@ -741,6 +757,7 @@ class Database:
         ).fetchall()
         return [self._leg_exit_row_to_dict(r) for r in rows]
 
+    @_locked_read
     def get_pending_leg_exits(self, account_id: str) -> list[dict]:
         """All pending leg_exit rows across **all dates**.  Pending exits can
         persist over weekends, so this intentionally does not filter by
@@ -765,6 +782,7 @@ class Database:
             )
             self._conn.commit()
 
+    @_locked_read
     def get_eod_sent(self, account_id: str, date_iso: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM eod_state WHERE account_id=? AND trade_date=? LIMIT 1",
@@ -776,6 +794,7 @@ class Database:
     # Idempotency ledger
     # ------------------------------------------------------------------
 
+    @_locked_read
     def has_execution(self, signal_id: str, account_id: str, action: str) -> bool:
         row = self._conn.execute(
             """SELECT 1 FROM execution_ledger

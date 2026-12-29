@@ -17,13 +17,15 @@ from src.integrations.ai.assistant import Assistant
 from src.integrations.telegram.split_signals import (
     SplitSignalCoordinator,
     current_message as current_split_message,
+    event_timestamp,
     is_barrier,
+    is_trigger_hint,
     looks_like_buy_candidate,
     merge_into_signal,
     parse_protection_levels,
     track_listener_message,
 )
-from src.trading.execution.split_protection import publish_levels
+from src.trading.execution.split_protection import publish_levels, publish_trigger
 from src.trading.execution.multi_account_manager import MultiAccountExecutionManager
 from src.integrations.telegram.notifier import Notifier
 from src.integrations.telegram.session import BusyTimeoutSQLiteSession
@@ -587,6 +589,7 @@ class BotListener:
             return
         interval = max(10, Config.ACTIVE_RECONCILE_POLL_SEC)
         logger.info(f"Active trade reconciler started (every {interval}s).")
+        idle_backfill: dict[str, float] = {}
         while not self._stop.is_set():
             try:
                 await asyncio.sleep(interval)
@@ -595,9 +598,15 @@ class BotListener:
                 for account_id, rt in self.multi_account.runtimes().items():
                     active_trades = await asyncio.to_thread(rt.trader._load_active_trades)
                     active_count = len(active_trades)
-                    if not active_count:
-                        continue
-                    logger.info(f"[RECONCILE][{account_id}] Polling broker for {active_count} active trade(s)...")
+                    if active_count:
+                        logger.info(f"[RECONCILE][{account_id}] Polling broker for {active_count} active trade(s)...")
+                    else:
+                        # Pending exit prices still need backfilling after the last trade closes.
+                        now = time.monotonic()
+                        last = idle_backfill.get(account_id)
+                        if last is not None and now - last < 300:
+                            continue
+                        idle_backfill[account_id] = now
                     stats = await asyncio.to_thread(rt.trader.maintain_active_trades, include_rearm=False)
                     if stats.get("removed"):
                         logger.info(
@@ -1904,6 +1913,99 @@ class BotListener:
                 await self._apply_late_split_levels(channel_id, entry)
         return True
 
+    async def _apply_late_trigger(self, channel_id: int, entry) -> None:
+        async with entry.lock:
+            if not entry.late_trigger:
+                return
+            entry.late_trigger = False
+            runtimes = getattr(self.multi_account, "runtimes", None)
+            if not callable(runtimes):
+                return
+
+            async def one(account_id, rt):
+                hold = getattr(rt.trader, "hold_pending_for_trigger", None)
+                if not callable(hold):
+                    return account_id, None
+                try:
+                    return account_id, await asyncio.to_thread(hold, entry.id, channel_id)
+                except Exception as exc:
+                    logger.error(f"[TRIGGER][{account_id}] Failed to hold entry: {exc}", exc_info=True)
+                    return account_id, (
+                        f"⚠️ {entry.signal.trading_symbol}: could not switch to a trigger entry ({exc})."
+                    )
+
+            pairs = await asyncio.gather(*(one(a, rt) for a, rt in list(runtimes().items())))
+            results = {account_id: str(msg) for account_id, msg in pairs if msg}
+            for account_id, msg in results.items():
+                logger.info(f"[TRIGGER][{account_id}] RESULT: {msg}")
+            if results:
+                await self.notifier.send_signal_result(
+                    "BUY",
+                    entry.signal.trading_symbol,
+                    self._format_multi_results("Trigger instruction from separate channel message", results),
+                )
+
+    async def _handle_trigger_hint(self, channel_id: int, hint, ancestors: list[str] | None = None) -> bool:
+        """Attach a separate 'wait for trigger' message to its buy signal."""
+        coordinator = self._split_coordinator()
+        if ancestors is not None:
+            target = coordinator.entry_by_text(channel_id, ancestors)
+            candidates = [target] if target is not None else []
+        else:
+            candidates = coordinator.neighbors(channel_id, hint)
+        waiting = [entry.parsed.wait() for entry in candidates if not entry.parsed.is_set()]
+        if waiting:
+            try:
+                await asyncio.wait_for(asyncio.gather(*waiting), timeout=15)
+            except asyncio.TimeoutError:
+                logger.warning("[TRIGGER] Timed out waiting for nearby buy signal parsing.")
+
+        if ancestors is not None:
+            entry = candidates[0] if candidates and candidates[0].valid else None
+            if entry is None:
+                return False
+            entry.trigger = True
+        else:
+            entry = coordinator.claim_trigger(channel_id, hint)
+            if entry is None:
+                logger.info(f"[TRIGGER] Stored trigger instruction for channel {channel_id}.")
+                return True
+
+        logger.info(
+            f"[TRIGGER] BUY {entry.signal.trading_symbol} on channel {channel_id} "
+            "will wait for its trigger."
+        )
+        if entry.eligible and entry.dispatched and not entry.trigger_applied:
+            entry.trigger_applied = True
+            publish_trigger(entry.id)
+            entry.late_trigger = True
+            if entry.finished:
+                await self._apply_late_trigger(channel_id, entry)
+        return True
+
+    @staticmethod
+    async def _skip_outdated_entry(event, coordinator, turn, signal, age_sec: float) -> str | None:
+        action = str(signal.action).upper()
+        is_entry = action in ("BUY", "SELL") or (
+            signal.is_spread
+            and any(str(leg.action).upper() in ("BUY", "SELL") for leg in signal.legs or [])
+        )
+        if not is_entry:
+            return None
+        label = signal.trading_symbol or "spread"
+        if not isinstance(event, _CatchupEvent):
+            limit_min = int(getattr(Config, "SIGNAL_LIVE_ENTRY_MAX_AGE_MIN", 10) or 0)
+            if limit_min > 0 and age_sec > limit_min * 60:
+                return (
+                    f"⏭️ Skipped stale {action} {label}: the Telegram message was "
+                    f"{age_sec / 60:.0f} min old on arrival (limit {limit_min} min)."
+                )
+        later = await coordinator.superseding_reply(int(event.chat_id), turn)
+        if later is not None:
+            what = "re-entry" if getattr(later, "reentry", False) else str(later.action)
+            return f"⏭️ Skipped {action} {label}: a {what} reply arrived before this entry was placed."
+        return None
+
     @track_listener_message
     async def _handle_message(self, event):
         child_text = str(event.raw_text or "")
@@ -2003,8 +2105,22 @@ class BotListener:
         split_fragment = None
         coordinator = self._split_coordinator()
         levels = None if event.is_reply else parse_protection_levels(child_text)
-        if levels is not None:
+        trigger_text = levels is None and is_trigger_hint(child_text)
+        trigger_hint = None
+        message_holder = current_split_message.get()
+        turn = coordinator.add_turn(event)
+        if message_holder is not None:
+            message_holder.append(turn)
+        else:
+            turn.release()
+        if trigger_text:
+            turn.done.set()
+            if not event.is_reply:
+                trigger_hint = coordinator.add_trigger_hint(event)
+        elif levels is not None:
             split_fragment = coordinator.add_fragment(event, levels)
+            if levels.combined:
+                turn.done.set()
         elif is_barrier(child_text):
             coordinator.add_entry(event, eligible=False, barrier=True)
         elif looks_like_buy_candidate(child_text):
@@ -2029,6 +2145,7 @@ class BotListener:
         if event.is_reply:
             is_reply = True
             parent_text = await self._collect_reply_chain_parent_text(event)
+            turn.ancestors = [str(parent_text or "")]
 
         raw_text = f"[CONTEXT: {parent_text}] {child_text}" if is_reply else child_text
         advisory_mode, advisory_reason, advisory_scope = self._detect_size_override_advisory(child_text)
@@ -2046,6 +2163,24 @@ class BotListener:
         logger.info("─" * 60)
         logger.info(f"[STAGE 1] MESSAGE RECEIVED")
         logger.info(f"[STAGE 1] is_reply={is_reply} | child_len={len(child_text)} | parent_len={len(parent_text)}")
+        sent_at = event_timestamp(event)
+        age_sec = max(0.0, time.time() - sent_at) if sent_at is not None else 0.0
+        if sent_at is not None:
+            sent_ist = datetime.datetime.fromtimestamp(sent_at, pytz.timezone("Asia/Kolkata"))
+            logger.info(
+                f"[STAGE 1] chat={chat_id} | msg_id={msg_id} | "
+                f"sent={sent_ist:%Y-%m-%d %H:%M:%S} IST | age={age_sec:.0f}s"
+            )
+        else:
+            logger.info(f"[STAGE 1] chat={chat_id} | msg_id={msg_id}")
+
+        if trigger_text:
+            handled = await self._handle_trigger_hint(
+                chat_id, trigger_hint, turn.ancestors if is_reply else None
+            )
+            if handled:
+                logger.info("─" * 60)
+                return
         logger.info(f"[STAGE 1] child : {child_text[:200]}")
         if is_reply:
             logger.info(f"[STAGE 1] parent: {parent_text[:200]}")
@@ -2099,9 +2234,27 @@ class BotListener:
             if split_entry.valid and split_entry.eligible:
                 signal.split_signal_id = split_entry.id
                 coordinator.attach_waiting(chat_id, split_entry)
+                coordinator.claim_waiting_triggers(chat_id, split_entry)
             elif signal and str(signal.action).upper() in ("SELL", "SPREAD", "EXIT_ALL", "CANCEL_PENDING"):
                 split_entry.barrier = True
             split_entry.parsed.set()
+
+        turn.signal = signal or None
+        turn.parsed.set()
+        if signal:
+            if not await coordinator.wait_turn(chat_id, turn):
+                logger.warning(
+                    f"[STAGE 3] Timed out waiting for earlier messages on channel {chat_id}; continuing."
+                )
+            skip = await self._skip_outdated_entry(event, coordinator, turn, signal, age_sec)
+            if skip:
+                if split_entry is not None:
+                    split_entry.eligible = False
+                turn.release()
+                logger.warning(f"[STAGE 3] {skip}")
+                await self.notifier.send_signal_result(signal.action, signal.trading_symbol, skip)
+                logger.info("─" * 60)
+                return
 
         if not signal:
             logger.info("[STAGE 2] Parser returned no signal — message ignored.")
@@ -2139,6 +2292,11 @@ class BotListener:
         signal.signal_channel_id = int(event.chat_id)
 
         if split_entry is not None and split_entry.valid and split_entry.eligible:
+            coordinator.claim_waiting_triggers(chat_id, split_entry)
+            if split_entry.trigger:
+                split_entry.trigger_applied = True
+                publish_trigger(split_entry.id)
+                logger.info(f"[TRIGGER] BUY {signal.trading_symbol} includes a separate trigger instruction.")
             if merge_into_signal(split_entry):
                 logger.info(
                     f"[SPLIT] BUY {signal.trading_symbol} includes protection from a separate "
@@ -2169,10 +2327,15 @@ class BotListener:
                 signal_id=signal_id,
             )
         finally:
-            if split_entry is not None and split_entry.dispatched:
-                split_entry.finished = True
-                if split_entry.late:
-                    await self._apply_late_split_levels(chat_id, split_entry)
+            try:
+                if split_entry is not None and split_entry.dispatched:
+                    split_entry.finished = True
+                    if split_entry.late:
+                        await self._apply_late_split_levels(chat_id, split_entry)
+                    if split_entry.late_trigger:
+                        await self._apply_late_trigger(chat_id, split_entry)
+            finally:
+                turn.release()
 
         # --- Stage 4: Notify ---
         if account_results:

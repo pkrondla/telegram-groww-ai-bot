@@ -484,7 +484,10 @@ class Assistant:
                 continue
             if self._is_non_actionable_strategy_text(chunk) and not self._has_fresh_entry_call(chunk):
                 continue
+            ambiguous = self._is_ambiguous_profit_text(tail or chunk) or self._is_ambiguous_profit_text(chunk)
             for phrase in self._EXIT_PHRASES:
+                if ambiguous and phrase in ("BOOK PROFIT", "BOOKED PROFIT"):
+                    continue
                 # Keep colon-style P&L summaries strict so generic commentary like
                 # "profit booking" does not become a forced EXIT_ALL.
                 if phrase in ("PROFIT :", "LOSS :"):
@@ -523,7 +526,10 @@ class Assistant:
             return False
         if cls._is_non_actionable_strategy_text(tail) and not cls._has_fresh_entry_call(tail):
             return False
+        ambiguous = cls._is_ambiguous_profit_text(tail)
         for phrase in cls._EXIT_PHRASES:
+            if ambiguous and phrase in ("BOOK PROFIT", "BOOKED PROFIT"):
+                continue
             if cls._normalize_for_match(phrase) in n:
                 return True
         for phrase in cls._TRAIL_PHRASES:
@@ -865,13 +871,22 @@ class Assistant:
                 tgt_now = float(data.get("target") or 0)
             except (TypeError, ValueError):
                 tgt_now = 0.0
-            if tgt_now <= 0:
-                fallback_targets = self._extract_latest_signal_targets(fallback) or self._extract_signal_targets(
-                    fallback
+            fallback_targets = [
+                float(x) for x in (
+                    self._extract_latest_signal_targets(fallback) or self._extract_signal_targets(fallback)
                 )
-                if fallback_targets:
-                    data["targets"] = [float(x) for x in fallback_targets[:3]]
-                    data["target"] = float(fallback_targets[0])
+            ]
+            # The model usually echoes only the first target of the original ladder.
+            if fallback_targets and (
+                tgt_now <= 0 or any(abs(t - tgt_now) < 0.01 for t in fallback_targets)
+            ):
+                try:
+                    entry_now = float((data.get("entry_range") or [0])[0] or 0)
+                except (TypeError, ValueError, IndexError):
+                    entry_now = 0.0
+                usable = [t for t in fallback_targets if t > entry_now] or fallback_targets
+                data["targets"] = usable[:3]
+                data["target"] = usable[0]
         logger.info(
             f"[STAGE 2] Revised entry levels: range={data.get('entry_range')} "
             f"sl={data.get('stop_loss')} tgt={data.get('target')} targets={data.get('targets')}"
@@ -1898,6 +1913,20 @@ class Assistant:
             return True
         return False
 
+    @classmethod
+    def _is_ambiguous_profit_text(cls, text: str) -> bool:
+        """"Once all book profit / our trade running in profit" may describe an open trade.
+
+        Leave such wording to the model instead of forcing an exit.
+        """
+        n = cls._normalize_for_match(str(text or ""))
+        if not re.search(r"\bBOOK(?:ED)? PROFIT\b", n):
+            return False
+        if re.search(r"\b(?:EXIT\w*|SQUARE\w*|CLOS\w+|SL HIT|STOP ?LOSS HIT)\b", n):
+            return False
+        conditional = re.search(r"(?<!AT )\bONCE (?:ALL|EVERYONE|EVERYBODY|YOU ALL|U ALL|WE ALL)\b", n)
+        return bool(conditional and re.search(r"\bTRADE (?:IS )?(?:STILL )?RUNNING\b", n))
+
     @staticmethod
     def _safe_underlying(raw: str, strike: str, option_type: str) -> str:
         s = str(raw or "").upper().strip()
@@ -2045,8 +2074,83 @@ Rules:
         """
         data = self._parse_signal_raw(message)
         if isinstance(data, dict):
+            data = self._reuse_parent_contract(data, message)
             return self._attach_signal_lots(data, message)
         return data
+
+    _CONTRACT_FIELDS = (
+        "official_symbol", "stock", "trading_symbol", "strike", "option_type",
+        "expiry_day", "expiry_month", "expiry_year", "expiry_format",
+    )
+
+    def _parent_contract(self, parent: str) -> dict | None:
+        """Contract of an already parsed entry signal, or a plain index contract in its text."""
+        key = self._normalize_for_match(str(parent or ""))
+        if not key:
+            return None
+        known = dict(self.__dict__.get("_known_contracts") or {})
+        if key in known:
+            return dict(known[key])
+        # Reply chains append older ancestors after the immediate parent.
+        matches = [k for k in known if k in key]
+        if matches and len({known[k].get("trading_symbol") for k in matches}) == 1:
+            return dict(known[matches[-1]])
+        upper = str(parent).upper()
+        found = {
+            (re.sub(r"\s+", "", m.group(1)), m.group(2), m.group(3))
+            for m in re.finditer(
+                r"\b(BANK\s*NIFTY|FIN\s*NIFTY|MIDCP\s*NIFTY|NIFTY|SENSEX|BANKEX)\s+"
+                r"(?:\d{1,2}\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\s+|\d{1,2}\s+)?"
+                r"(\d{4,6})\s*(CE|PE)\b",
+                upper,
+            )
+        }
+        strikes = set(re.findall(r"(?<!\d)(\d{2,6})\s*(CE|PE)\b", upper))
+        if len(found) != 1 or len(strikes) != 1:
+            return None
+        underlying, strike, option = found.pop()
+        if underlying not in self._INDEX_UNDERLYINGS:
+            return None
+        day, month, year = self._current_week_expiry(underlying)
+        return {
+            "official_symbol": underlying, "stock": underlying, "strike": strike,
+            "option_type": option, "expiry_day": day, "expiry_month": month, "expiry_year": year,
+        }
+
+    def _reuse_parent_contract(self, data: dict, message) -> dict:
+        if data.get("spread"):
+            return data
+        full, parent, is_reply, child = self._coerce_message_parts(message)
+        if not is_reply:
+            inner, tail = self._split_context_and_tail(full)
+            if inner.strip():
+                parent, child, is_reply = inner, tail, True
+        action = str(data.get("action") or "").upper()
+        if action == "BUY" and not is_reply and data.get("trading_symbol") and self._has_symbol_fields(data):
+            key = self._normalize_for_match(child)
+            if len(key) >= 12:
+                known = self.__dict__.setdefault("_known_contracts", {})
+                known[key] = {f: data[f] for f in self._CONTRACT_FIELDS if f in data}
+                while len(known) > 200:
+                    known.pop(next(iter(known)), None)
+            return data
+        if not (is_reply and data.get("bind_unique_active")) or re.search(r"\d{2,6}\s*(?:CE|PE)\b", child.upper()):
+            return data
+        contract = self._parent_contract(parent)
+        if not contract:
+            return data
+        try:
+            resolved = {**data, **contract}
+            if not contract.get("trading_symbol"):
+                resolved = self._apply_symbol_factory(self._apply_alias_to_data(resolved))
+        except Exception as e:
+            logger.warning(f"[STAGE 2] Could not reuse parent contract: {e}")
+            return data
+        if not resolved.get("trading_symbol"):
+            return data
+        resolved.pop("bind_unique_active", None)
+        logger.info(f"[STAGE 2] {action}: reused parent contract {resolved.get('trading_symbol')}.")
+        return resolved
 
     def _parse_signal_raw(self, message):
         """
@@ -2273,6 +2377,12 @@ Rules:
                     child_text=tail or child_text,
                     is_reply=has_context,
                 )
+                if has_context and not (data and data.get("is_trade")):
+                    contract = self._parent_contract(context_inner or parent_text)
+                    if contract:
+                        data = dict(contract, is_trade=True, stop_loss=0, entry_range=[0, 0])
+                        if data.get("expiry_format") == "monthly":
+                            data["expiry_day"] = "01"
                 if data and data.get("is_trade"):
                     clear_sl = self._has_explicit_zero_sl(tail or child_text)
                     data["action"] = "UPDATE_TGT"

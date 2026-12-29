@@ -21,6 +21,12 @@ TERMINAL = {
 FILLED = {"EXECUTED", "FILLED", "COMPLETED", "COMPLETE"}
 SMART_TERMINAL = TERMINAL
 REMINDER_SECONDS = 600
+CANCEL_POLL_DELAYS = (0.3, 0.5, 0.8, 1.0)
+CANCEL_GRACE_SECONDS = 20
+EXIT_INTENT_SECONDS = 60
+MAX_TARGET_ATTEMPTS = 2
+REJECTED = {"REJECTED", "FAILED", "REJECT"}
+_MARGIN_REMARK = re.compile(r"margin|insufficient|shortfall|funds|balance", re.I)
 _GUARD = threading.RLock()
 _SENSITIVE = re.compile(
     r"authorization|token|secret|api[_-]?key|password|totp|cookie|credential", re.I
@@ -60,6 +66,27 @@ def _status(payload: dict) -> str:
 def _backoff(attempts: int) -> int:
     steps = (5, 15, 30, 60, 120, 300)
     return steps[min(max(int(attempts), 1), len(steps)) - 1]
+
+
+def wait_for_broker(check, delays=None) -> bool:
+    """Run check now and again after short delays until it returns True."""
+    if check():
+        return True
+    for delay in (CANCEL_POLL_DELAYS if delays is None else delays):
+        if delay > 0:
+            time.sleep(delay)
+        if check():
+            return True
+    return False
+
+
+def _cancel_in_flight(order: dict | None) -> bool:
+    if not order or _terminal(order):
+        return False
+    status = str(order.get("status") or "").upper()
+    if "CANCEL" in status:
+        return True
+    return bool(order.get("cancel_accepted"))
 
 
 def _identity(rec: dict) -> str:
@@ -256,6 +283,7 @@ class ProtectionFallbackMixin:
             _db().set_protection_state(
                 self.account_id, "account", {"manual": mode, "fallback_date": ""}
             )
+            self._pf_monitor_targets_on = ""
         label = "native Groww OCO" if mode == "OCO" else "regular linked stop-loss and target orders"
         return (
             f"[{self.account_id}] New trades will use {label}. "
@@ -882,6 +910,11 @@ class ProtectionFallbackMixin:
                         return
                 raise second
 
+    @staticmethod
+    def _pf_cancel_grace(order: dict) -> bool:
+        started = _f(order.get("cancel_started"))
+        return _cancel_in_flight(order) and bool(started) and time.time() - started < CANCEL_GRACE_SECONDS
+
     def _pf_cancel(self, state: dict, order: dict | None, *, force: bool = False) -> bool:
         if _terminal(order):
             return True
@@ -894,7 +927,12 @@ class ProtectionFallbackMixin:
                 return True
             if not order.get("id"):
                 error = f"Order reference {order.get('ref')} is not yet confirmed"
+            elif self._pf_cancel_grace(order) and now < _f(order.get("cancel_next")):
+                return False
             elif force or now >= _f(order.get("cancel_next")):
+                order["intentional_cancel"] = True
+                order.setdefault("cancel_started", now)
+                self._pf_save(state)
                 try:
                     self._pf_api(
                         "cancel_order",
@@ -903,14 +941,30 @@ class ProtectionFallbackMixin:
                         groww_order_id=order["id"],
                         segment=state["segment"],
                     )
+                    order["cancel_accepted"] = True
                 except Exception as exc:
                     error = str(exc)
-                self._pf_refresh(state, order)
-                if _terminal(order):
+
+                def settled() -> bool:
+                    self._pf_refresh(state, order)
+                    return _terminal(order)
+
+                if (settled() if error else wait_for_broker(settled)):
                     self._pf_save(state)
                     return True
+                if self._pf_cancel_grace(order):
+                    order["cancel_next"] = time.time() + 10
+                    self._pf_save(state)
+                    logger.info(
+                        "[PROTECTION] [%s] %s cancellation of %s still in progress (%s)",
+                        self.account_id, state["symbol"], order.get("id"), order.get("status"),
+                    )
+                    return False
+                if error and not _cancel_in_flight(order):
+                    order.pop("cancel_started", None)
+                    order["intentional_cancel"] = False
                 order["cancel_attempts"] = _i(order.get("cancel_attempts")) + 1
-                order["cancel_next"] = now + _backoff(order["cancel_attempts"])
+                order["cancel_next"] = time.time() + _backoff(order["cancel_attempts"])
             else:
                 return False
         except Exception as exc:
@@ -972,6 +1026,15 @@ class ProtectionFallbackMixin:
         }
         pair[side] = order
         self._pf_save(state)
+
+        def note_error(message) -> None:
+            message = self._pf_redact(str(message or ""))
+            order["remark"] = message
+            if side == "sl" or market:
+                state["last_error"] = message
+            else:
+                pair["target_error"] = message
+
         kwargs = dict(
             validity="DAY",
             exchange=state["exchange"],
@@ -1008,19 +1071,17 @@ class ProtectionFallbackMixin:
                     )
                     if initial_status in TERMINAL:
                         self._pf_apply_order(order, dict(response, order_status=initial_status))
-                if order["status"] in ("REJECTED", "FAILED", "REJECT"):
-                    state["last_error"] = str(
-                        order.get("remark") or response.get("remark") or order["status"]
-                    )
+                if order["status"] in REJECTED:
+                    note_error(order.get("remark") or response.get("remark") or order["status"])
             elif isinstance(response, dict) and _status(response) in ("REJECTED", "FAILED", "REJECT"):
                 order["status"] = "REJECTED"
-                state["last_error"] = str(response.get("remark") or _status(response))
+                note_error(response.get("remark") or _status(response))
             else:
                 order["status"] = "UNKNOWN"
-                state["last_error"] = "Groww returned no order ID"
+                note_error("Groww returned no order ID")
                 self._pf_resolve(state, order)
         except Exception as exc:
-            state["last_error"] = self._pf_redact(str(exc))
+            note_error(exc)
             order["status"] = "UNKNOWN"
             found = self._pf_resolve(state, order)
             if not found and not _terminal(order):
@@ -1041,8 +1102,9 @@ class ProtectionFallbackMixin:
                     order["status"] = "REJECTED"
         self._pf_save(state)
         logger.info(
-            "[PROTECTION] [%s] %s %s order=%s ref=%s qty=%s status=%s",
-            self.account_id, state["symbol"], side, order.get("id"), ref, qty, order.get("status"),
+            "[PROTECTION] [%s] %s %s order=%s ref=%s type=%s price=%s qty=%s status=%s%s",
+            self.account_id, state["symbol"], side, order.get("id"), ref, order_type, price, qty,
+            order.get("status"), f" remark={order['remark']}" if order.get("remark") else "",
         )
         return order
 
@@ -1226,8 +1288,11 @@ class ProtectionFallbackMixin:
                         )
                     except Exception as exc:
                         error = str(exc)
-            self._pf_native_refresh(state, native)
-            if native.get("done"):
+            def settled() -> bool:
+                self._pf_native_refresh(state, native)
+                return bool(native.get("done"))
+
+            if (settled() if error else wait_for_broker(settled)):
                 self._pf_save(state)
                 return True
         except Exception as exc:
@@ -1281,7 +1346,14 @@ class ProtectionFallbackMixin:
             for side in ("sl", "target"):
                 order = pair.get(side)
                 try:
+                    was_open = not _terminal(order)
                     self._pf_refresh(state, order)
+                    if was_open and str(order.get("status")) in REJECTED:
+                        logger.warning(
+                            "[PROTECTION] [%s] %s %s order=%s price=%s rejected later: %s",
+                            self.account_id, state["symbol"], side, order.get("id"),
+                            order.get("price"), order.get("remark") or order.get("status"),
+                        )
                 except Exception as exc:
                     errors.append(exc)
         for native in state.get("native") or []:
@@ -1336,6 +1408,13 @@ class ProtectionFallbackMixin:
             total_value = 0.0
             total_qty = 0
             for o in orders:
+                if _f(o.get("avg_price")) <= 0 and o.get("id"):
+                    try:
+                        detail = _unwrap(self.client.get_order_detail(
+                            segment=state["segment"], groww_order_id=o["id"]))
+                        o["avg_price"] = _f(detail.get("average_fill_price"))
+                    except Exception:
+                        pass
                 side = o.get("side")
                 if not side:
                     side = "sl" if str(o.get("type")).upper().startswith("SL") else "target"
@@ -1396,6 +1475,42 @@ class ProtectionFallbackMixin:
             if oid:
                 self._closed_entry_order_ids.add(str(oid))
 
+    def _pf_external_fill(self, state: dict, qty: int) -> tuple[float, str]:
+        """Find the broker sells, outside this trade's own orders, that closed qty."""
+        try:
+            known = set(state.get("entry_ids") or []) | set(state.get("exit_ids") or [])
+            for pair in state.get("pairs") or []:
+                known.update(str(o.get("id") or "") for o in _orders(pair))
+            for n in state.get("native") or []:
+                known.update(str(n.get(k) or "") for k in ("id", "target_order_id", "stop_order_id"))
+            for other in self._pf_all().values():
+                for pair in other.get("pairs") or []:
+                    known.update(str(o.get("id") or "") for o in _orders(pair))
+            rows = []
+            for o in self._pf_list("regular", state["segment"]):
+                oid = str(o.get("groww_order_id") or "")
+                if not oid or oid in known or str(o.get("order_reference_id") or "")[:2] in ("FB", "FX"):
+                    continue
+                if str(o.get("transaction_type") or "").upper() != "SELL" or not self._pf_matches(state, o):
+                    continue
+                filled = _i(o.get("filled_quantity"))
+                price = _f(o.get("average_fill_price"))
+                stamp = str(o.get("exchange_time") or o.get("created_at") or o.get("trade_date") or "")
+                if filled > 0 and price > 0 and stamp:
+                    rows.append((stamp, oid, filled, price))
+            rows.sort(reverse=True)
+            left, value, first = qty, 0.0, ""
+            for _stamp, oid, filled, price in rows:
+                take = min(left, filled)
+                value += take * price
+                left -= take
+                first = first or oid
+                if left <= 0:
+                    return value / qty, first
+        except Exception as exc:
+            logger.warning("[PROTECTION] Could not find external exit for %s: %s", state.get("symbol"), exc)
+        return 0.0, ""
+
     def _pf_finish(self, state: dict, rec: dict, *, notify: bool = True) -> bool:
         if not self._pf_cancel_all(state):
             state["closing"] = True
@@ -1406,13 +1521,16 @@ class ProtectionFallbackMixin:
         external += sum(_i(n.get("external_closed")) for n in state.get("native") or [])
         external -= _i(state.get("external_recorded"))
         if external > 0:
+            price, oid = self._pf_external_fill(state, external)
             self._record_completed_trade(
                 symbol=state["symbol"],
                 active_rec=rec,
-                close_reason="RECONCILE_FLAT",
-                exit_price=0.0,
+                close_reason="RECONCILE_BROKER_FILL" if price > 0 else "RECONCILE_FLAT",
+                exit_price=price,
                 exit_qty=external,
-                exit_pending=True,
+                close_order_id=oid,
+                exit_pending=price <= 0,
+                exit_fill_source="broker_history" if price > 0 else "",
             )
         self._pf_mark_closed(rec)
         current = self._load_active_trades().get(state["key"])
@@ -1510,6 +1628,7 @@ class ProtectionFallbackMixin:
                 self._pf_alert(state, self._pf_summary(state))
             state["unprotected"] = False
             state["unprotected_alert_at"] = 0
+            state["last_error"] = ""
             state["announced"] = True
         self._pf_save(state)
 
@@ -1537,6 +1656,57 @@ class ProtectionFallbackMixin:
             )
         return "\n".join(lines)
 
+    def _pf_resting_targets_allowed(self, pair: dict) -> bool:
+        from src.core.config import Config
+
+        if not getattr(Config, "FALLBACK_RESTING_TARGETS", True):
+            return False
+        if _i(pair.get("target_attempts")) >= MAX_TARGET_ATTEMPTS:
+            return False
+        return self.__dict__.get("_pf_monitor_targets_on") != self._today_ist_iso()
+
+    def _pf_target_failed(self, state: dict, pair: dict, order: dict | None) -> None:
+        order = order or {}
+        status = str(order.get("status") or "")
+        reason = str(order.get("remark") or pair.get("target_error") or status or "")
+        pair["monitor_target"] = True
+        pair["target_attempts"] = _i(pair.get("target_attempts")) + 1
+        pair["target_next_retry"] = time.time() + _backoff(pair["target_attempts"] + 2)
+        if order and _terminal(order):
+            order["retry_scheduled"] = True
+        scope = ""
+        if status in REJECTED and _MARGIN_REMARK.search(reason):
+            # Groww margins a second sell on the same quantity as a fresh short.
+            self._pf_monitor_targets_on = self._today_ist_iso()
+            scope = " Targets on this account will be monitored by the bot for the rest of today."
+            event = "target-margin"
+        else:
+            event = "target:" + pair["id"]
+        events = state.setdefault("events", {})
+        if event in events:
+            return
+        events[event] = time.time()
+        self._pf_alert(
+            state,
+            f"⚠️ {state['symbol']}: target order failed" + (f" ({reason})" if reason else "")
+            + f". Stop loss remains active; the bot is monitoring target {pair.get('target_price')}.{scope}",
+        )
+
+    def _pf_target_recovered(self, pair: dict, target: dict) -> bool:
+        # A resting target the bot cancelled itself should simply be replaced.
+        if target.get("intentional_cancel"):
+            pair["target_next_retry"] = 0
+            return True
+        return False
+
+    def _pf_channel_touch(self, state: dict, touch: int) -> None:
+        with protection_lock(self):
+            current = self._pf_get(state["key"])
+            if current and touch > _i(current.get("channel_touch")):
+                current["channel_touch"] = int(touch)
+                self._pf_save(current)
+            self._pf_sync(state)
+
     def _pf_sync(self, state: dict, *, force: bool = False) -> None:
         with protection_lock(self):
             key = state["key"]
@@ -1559,6 +1729,12 @@ class ProtectionFallbackMixin:
             if state.get("exit_order"):
                 if self._pf_check_manual_exit(state, rec):
                     return
+            if state.get("exit_requested"):
+                result = self._pf_exit(state, resume=True)
+                current = self._pf_get(key)
+                if current is None or not current.get("exit_requested"):
+                    self._pf_alert(state, result)
+                return
 
             try:
                 if not state.get("initialized"):
@@ -1679,6 +1855,10 @@ class ProtectionFallbackMixin:
                     sl = pair.get("sl")
                     target = pair.get("target")
 
+                    if pair.get("software_cancel_pending"):
+                        self._pf_resume_software_target(state, pair, mismatch_pending)
+                        continue
+
                     if pair.get("software_target_exit"):
                         if _live(target) or (target and not _terminal(target)):
                             continue
@@ -1702,6 +1882,7 @@ class ProtectionFallbackMixin:
                                 pair["attempts"] = _i(pair.get("attempts")) + 1
                                 pair["next_retry"] = now + _backoff(pair["attempts"])
                             elif str(sl.get("status")) in ("CANCELLED", "CANCELED") and not sl.get("intentional_cancel"):
+                                state["last_error"] = "Stop-loss order was cancelled outside the bot"
                                 pair["attempts"] = _i(pair.get("attempts")) + 1
                                 pair["next_retry"] = now + _backoff(pair["attempts"])
                         self._pf_save(state)
@@ -1749,24 +1930,34 @@ class ProtectionFallbackMixin:
                     if _live(target):
                         self._pf_modify(state, pair, "target")
                         pair["monitor_target"] = False
+                        # An initial NEW is not acceptance; reset only once it has rested.
+                        if _i(pair.get("target_attempts")) and now - _f(target.get("created_at")) >= 60:
+                            pair["target_attempts"] = 0
                         continue
                     if target and not _terminal(target):
                         continue
 
+                    if mismatch_pending or state.get("conflict"):
+                        continue
+                    if not _live(sl) and not (target and str(target.get("status")) in REJECTED):
+                        continue
+
                     if target and _terminal(target) and not target.get("retry_scheduled"):
                         target["retry_scheduled"] = True
-                        if str(target.get("status")) not in ("EXPIRED",):
-                            pair["target_attempts"] = _i(pair.get("target_attempts")) + 1
-                            pair["target_next_retry"] = now + _backoff(pair["target_attempts"])
-                            pair["monitor_target"] = True
+                        if str(target.get("status")) != "EXPIRED":
+                            if not self._pf_target_recovered(pair, target):
+                                self._pf_target_failed(state, pair, target)
 
-                    if not _live(sl) or mismatch_pending or state.get("conflict"):
+                    if not _live(sl):
                         continue
 
                     target_price = _f(pair.get("target_price"))
                     if target_price <= 0:
                         continue
 
+                    resting = self._pf_resting_targets_allowed(pair)
+                    if not resting:
+                        pair["monitor_target"] = True
                     if pair.get("monitor_target"):
                         current_price = ltp()
                         if current_price > 0 and current_price >= target_price:
@@ -1774,6 +1965,8 @@ class ProtectionFallbackMixin:
                                 self._pf_software_target(state, pair)
                             continue
 
+                    if not resting:
+                        continue
                     if not force and now < _f(pair.get("target_next_retry")):
                         continue
 
@@ -1788,20 +1981,10 @@ class ProtectionFallbackMixin:
                     placed = self._pf_place(state, pair, "target")
                     if placed and (_live(placed) or str(placed.get("status")) in FILLED):
                         pair["monitor_target"] = False
-                        pair["target_attempts"] = 0
                         pair["target_next_retry"] = 0
+                        pair.pop("target_error", None)
                     else:
-                        pair["monitor_target"] = True
-                        pair["target_attempts"] = _i(pair.get("target_attempts")) + 1
-                        pair["target_next_retry"] = now + _backoff(pair["target_attempts"])
-                        if placed and _terminal(placed):
-                            placed["retry_scheduled"] = True
-                        self._pf_event_alert(
-                            state,
-                            "target:" + pair["id"],
-                            f"⚠️ {state['symbol']}: target order failed. Stop loss remains active; "
-                            f"the bot is monitoring target {target_price}.",
-                        )
+                        self._pf_target_failed(state, pair, placed)
 
                     if _remaining(pair) <= 0:
                         for side in ("sl", "target"):
@@ -1813,6 +1996,13 @@ class ProtectionFallbackMixin:
                     return
                 rec = self._pf_write_book(state, rec)
                 self._pf_journal(state, rec)
+                if mismatch_pending:
+                    # Wait to learn whether the position was closed before alerting.
+                    logger.info(
+                        "[PROTECTION] [%s] %s: broker qty %s below expected; confirming.",
+                        self.account_id, state["symbol"], (state.get("mismatch") or {}).get("available"),
+                    )
+                    return
                 self._pf_report_status(state)
             except Exception as exc:
                 state["last_error"] = self._pf_redact(str(exc))
@@ -1832,24 +2022,53 @@ class ProtectionFallbackMixin:
                     )
                 self._pf_save(state)
 
+    def _pf_resume_software_target(self, state: dict, pair: dict, mismatch_pending: bool) -> None:
+        started = _f(pair.get("software_cancel_pending"))
+        sl = pair.get("sl")
+        if _terminal(sl):
+            if mismatch_pending:
+                return
+            pair.pop("software_cancel_pending", None)
+            self._pf_execute_software_target(state, pair)
+            return
+        if time.time() - started < EXIT_INTENT_SECONDS:
+            return
+        pair.pop("software_cancel_pending", None)
+        pair["software_target_exit"] = False
+        pair["software_next_retry"] = time.time() + 15
+        self._pf_alert(
+            state,
+            f"⚠️ {state['symbol']}: target exit abandoned because cancellation of stop "
+            f"{sl.get('id')} was not confirmed. Check Groww.",
+        )
+        self._pf_save(state)
+
     def _pf_software_target(self, state: dict, pair: dict) -> None:
         """Execute a monitored target after confirming cancellation of its stop."""
         pair["software_target_exit"] = True
-        self._pf_save(state)
         sl = pair.get("sl")
         if sl:
             sl["intentional_cancel"] = True
+        self._pf_save(state)
         if not self._pf_cancel(state, sl):
-            # Keep the existing stop if cancellation was not confirmed.
-            pair["software_target_exit"] = False
-            if sl:
-                sl["intentional_cancel"] = False
+            if _cancel_in_flight(sl):
+                # Groww accepted the cancel; finish the exit once it confirms.
+                sl["intentional_cancel"] = True
+                pair["software_cancel_pending"] = time.time()
+            else:
+                pair["software_target_exit"] = False
+                pair["software_next_retry"] = time.time() + 5
+                if sl:
+                    sl["intentional_cancel"] = False
             self._pf_save(state)
             return
         if _remaining(pair) <= 0:
             pair["software_target_exit"] = False
             self._pf_save(state)
             return
+        self._pf_execute_software_target(state, pair)
+
+    def _pf_execute_software_target(self, state: dict, pair: dict) -> None:
         placed = self._pf_place(state, pair, "target", market=True)
         if not placed or (_terminal(placed) and _remaining(pair) > 0):
             pair["software_target_exit"] = False
@@ -1911,8 +2130,10 @@ class ProtectionFallbackMixin:
 
         active_pairs = [p for p in state.get("pairs") or [] if _remaining(p) > 0]
         lot = _i(rec.get("lot_size"))
+        forced = _i(state.get("channel_touch"))
+        rank = {"T1_HIT": 1, "T1_TOUCHED": 1, "T2_HIT": 2, "T2_TOUCHED": 2}
         if (
-            not stage
+            (not stage or forced) and rank.get(stage, 0) < 2
             and getattr(Config, "SINGLE_LOT_TRAIL_ENABLED", False)
             and len(active_pairs) == 1
             and not state.get("native")
@@ -1920,23 +2141,45 @@ class ProtectionFallbackMixin:
             and (lot <= 0 or _remaining(active_pairs[0]) <= lot)
         ):
             price = float(self._fetch_ltp(state["exchange"], state["symbol"], state["segment"]) or 0)
+            touch = forced
+            if price >= targets[0]:
+                touch = max(touch, 1)
             if len(targets) >= 3 and price >= targets[1]:
-                stage = "T2_TOUCHED"
-            elif price >= targets[0]:
-                stage = "T1_TOUCHED"
-        if not stage or stage == state.get("trail_stage"):
+                touch = max(touch, 2)
+            touched = ""
+            if touch >= 2 and len(targets) >= 3:
+                touched = "T2_TOUCHED"
+            elif touch >= 1:
+                touched = "T1_TOUCHED"
+            if rank.get(touched, 0) > rank.get(stage, 0):
+                stage = touched
+        if not stage or rank.get(stage, 0) <= rank.get(str(state.get("trail_stage") or ""), 0):
             return
         desired = float(self._derive_progression_sl_true(rec, stage))
         desired = float(self._round_price_to_tick(desired, mode="nearest"))
         if desired <= 0:
             return
+        if stage.endswith("TOUCHED") and forced:
+            price = float(self._fetch_ltp(state["exchange"], state["symbol"], state["segment"]) or 0)
+            if price <= 0:
+                return
+            if desired >= price:
+                # The channel's report is stale relative to the market; keep the existing stop.
+                state["channel_touch"] = 0
+                self._pf_save(state)
+                logger.info("[PROTECTION] %s: skipped %s lock at %s with price %s", state["symbol"], stage, desired, price)
+                return
+        moved = False
         for pair in active_pairs:
-            if desired > _f(pair.get("sl_price")):
+            if desired > _f(pair.get("sl_price")) + 1e-6:
                 pair["sl_price"] = desired
+                moved = True
+        previous = _f(rec.get("sl_true")) or _f(rec.get("stop_loss"))
         for native in state.get("native") or []:
-            if not native.get("done") and self._pf_native_remaining(native) > 0:
+            if not native.get("done") and self._pf_native_remaining(native) > 0 and desired > previous + 1e-6:
                 try:
                     self._modify_oco_sl(state["key"], native["id"], desired)
+                    moved = True
                 except Exception as exc:
                     self._pf_event_alert(
                         state, "native-trail",
@@ -1947,11 +2190,15 @@ class ProtectionFallbackMixin:
         current = self._load_active_trades().get(state["key"])
         if current is not None:
             current = dict(current)
-            current["sl_true"] = desired
-            current["stop_loss"] = desired
+            if moved and desired > previous:
+                current["sl_true"] = desired
+                current["stop_loss"] = desired
             current["sl_progress_stage"] = stage
             self._upsert_slice(state["key"], current)
-        self._pf_alert(state, f"🔐 {state['symbol']}: {stage}; stop loss moved to {desired}.")
+        if moved:
+            self._pf_alert(state, f"🔐 {state['symbol']}: {stage}; stop loss moved to {desired}.")
+        else:
+            logger.info("[PROTECTION] %s: %s; existing stop loss is already at or above %s", state["symbol"], stage, desired)
 
     def monitor_protection_fallbacks(self) -> None:
         if self.client is None:
@@ -2072,15 +2319,33 @@ class ProtectionFallbackMixin:
                     current = self._load_active_trades().get(state["key"])
                     if current is not None:
                         current = dict(current)
-                        current["target"] = float(targets[0])
-                        current["signal_targets"] = list(targets)
+                        ladder = self._record_signal_targets(current)
+                        if len(targets) == 1 and len(ladder) > 1:
+                            # Keep earlier milestones so trailing still works after "HOLD FOR X".
+                            open_idx = [
+                                _i(x.get("target_index"), 1) for x in state.get("pairs") or [] if _remaining(x) > 0
+                            ] + [
+                                _i(n.get("target_index"), 1) for n in state.get("native") or []
+                                if self._pf_native_remaining(n) > 0
+                            ]
+                            first = min(open_idx) if open_idx else len(ladder)
+                            if first > 1:
+                                current["signal_targets"] = (
+                                    [t for t in ladder[:first - 1] if t < targets[0]] + [float(targets[0])]
+                                )
+                            else:
+                                current["target"] = float(targets[0])
+                                current["signal_targets"] = list(targets)
+                        else:
+                            current["target"] = float(targets[0])
+                            current["signal_targets"] = list(targets)
                         self._upsert_slice(state["key"], current)
                 if failures:
                     return f"⚠️ UPDATE_TGT failed for {symbol}: {', '.join(failures)}."
                 return f"🎯 UPDATE_TGT SUCCESS: {symbol} target {targets[0]}."
             return f"⚠️ Unsupported action {action} for {symbol}."
 
-    def _pf_exit(self, state: dict) -> str:
+    def _pf_exit(self, state: dict, resume: bool = False) -> str:
         key = state["key"]
         symbol = state["symbol"]
         rec = self._normalize_active_trade_record(self._load_active_trades().get(key) or {})
@@ -2102,15 +2367,34 @@ class ProtectionFallbackMixin:
                     self._pf_initialize(state, rec)
             self._pf_refresh_all(state, rec)
         except Exception as exc:
+            if resume and time.time() - _f(state.get("exit_requested")) < EXIT_INTENT_SECONDS:
+                return ""
+            if resume:
+                self._pf_restore_after_exit(state)
             return f"⚠️ EXIT_ALL stopped for {symbol}: could not verify protective orders ({exc})."
 
-        if not self._pf_cancel_all(state, force=True):
+        if not self._pf_cancel_all(state, force=not resume):
+            started = _f(state.get("exit_requested")) or time.time()
+            waiting = [
+                o for pair in state.get("pairs") or [] for o in _orders(pair, history=False)
+                if not _terminal(o)
+            ]
+            native_live = any(not n.get("done") for n in state.get("native") or [])
+            if (waiting and not native_live and all(_cancel_in_flight(o) for o in waiting)
+                    and time.time() - started < EXIT_INTENT_SECONDS):
+                state["exit_requested"] = started
+                self._pf_save(state)
+                return (
+                    f"⏳ EXIT_ALL for {symbol}: waiting for cancellation of protective orders. "
+                    "The exit will be sent once it is confirmed."
+                )
             self._pf_restore_after_exit(state)
             return (
                 f"⚠️ EXIT_ALL stopped for {symbol}: cancellation of protective orders "
                 "was not confirmed. No exit sell order was sent."
             )
 
+        state.pop("exit_requested", None)
         try:
             pos, broker_qty = self._pf_position(state)
         except Exception as exc:
@@ -2212,9 +2496,12 @@ class ProtectionFallbackMixin:
         )
 
     def _pf_restore_after_exit(self, state: dict) -> None:
+        state.pop("exit_requested", None)
         for pair in state.get("pairs") or []:
             pair["next_retry"] = 0
             pair["target_next_retry"] = 0
+            if pair.pop("software_cancel_pending", None):
+                pair["software_target_exit"] = False
             for side in ("sl", "target"):
                 order = pair.get(side)
                 if order and _terminal(order):
@@ -2277,6 +2564,8 @@ class ProtectionFallbackMixin:
             left -= take
 
         state.pop("exit_order", None)
+        if order.get("id"):
+            state.setdefault("exit_ids", []).append(str(order["id"]))
         self._pf_save(state)
         if state.get("initialized"):
             remaining = self._pf_total_remaining(state)

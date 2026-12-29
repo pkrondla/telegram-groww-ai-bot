@@ -320,6 +320,10 @@ class Config:
     ENTRY_SINGLE_LIMIT_ORDER = os.getenv("ENTRY_SINGLE_LIMIT_ORDER", "true").lower() == "true"
     # "Buy above X" waits until premium trades through X, then allows this many points of buffer.
     ENTRY_BREAKOUT_BUFFER_PTS = max(0.0, float(os.getenv("ENTRY_BREAKOUT_BUFFER_PTS", "2")))
+    # Live channel entries older than this are skipped; exits and updates still apply. 0 disables.
+    SIGNAL_LIVE_ENTRY_MAX_AGE_MIN = max(0, int(os.getenv("SIGNAL_LIVE_ENTRY_MAX_AGE_MIN", "10")))
+    # Failover protection: rest a LIMIT target at the broker. When false, the bot monitors targets.
+    FALLBACK_RESTING_TARGETS = os.getenv("FALLBACK_RESTING_TARGETS", "true").lower() == "true"
     # Ignore a repeated identical channel post of the same text inside this window.
     DUPLICATE_SIGNAL_WINDOW_SEC = max(15, int(os.getenv("DUPLICATE_SIGNAL_WINDOW_SEC", "120")))
     # Replay recent signal-channel messages after startup or when a channel is armed.

@@ -147,6 +147,14 @@ class StateEngine:
                 cancel = getattr(self._trader, "cancel_pending_entries_for_symbol", None)
                 if callable(cancel):
                     notes = cancel(symbol, reason="REENTRY", channel_id=channel_id) or []
+                    if self._has_open_slice(channel_id, symbol) or self._has_pending_slice(channel_id, symbol):
+                        logger.warning(
+                            f"[STAGE 3] Re-entry for {symbol} blocked: earlier entry filled or is unconfirmed."
+                        )
+                        return "\n".join(
+                            [f"⚠️ DUPLICATE: {symbol} earlier entry filled or its cancellation is unconfirmed. "
+                             "Re-entry ignored."] + [str(n) for n in notes]
+                        )
                     logger.info(
                         f"[STAGE 3] Re-entry replaced pending setup for {symbol} on channel {channel_id}: {notes}"
                     )
@@ -426,7 +434,12 @@ class StateEngine:
         if callable(cancel_pending):
             target = resolved or symbol
             if str(target or "").strip():
-                pending_notes = list(cancel_pending(str(target), reason="T1/RECONCILE") or [])
+                channel_id = int(getattr(signal, "signal_channel_id", 0) or 0)
+                scope = {"channel_id": channel_id} if channel_id else {}
+                pending_notes = list(cancel_pending(str(target), reason="T1/RECONCILE", **scope) or [])
+                if not resolved and pending_notes:
+                    # The cancelled limit may already have filled.
+                    resolved = self._resolve_active_symbol(str(target))
         if not resolved:
             if pending_notes:
                 return "\n".join(pending_notes)
@@ -446,7 +459,11 @@ class StateEngine:
         forced_touch = 0
         hit_index = getattr(self._trader, "_channel_target_hit_index", None)
         if callable(hit_index):
-            forced_touch = int(hit_index(hit_text) or 0)
+            # Prefer the reply itself; an ancestor may mention another target.
+            child = str(getattr(signal, "raw_child_text", "") or "")
+            forced_touch = int(hit_index(child) or 0) if child else 0
+            if not forced_touch:
+                forced_touch = int(hit_index(hit_text) or 0)
         prog_msg = self._trader.sync_target_progression_for_symbol(resolved, forced_touch=forced_touch)
         if prog_msg:
             logger.info(f"[STAGE 3] RECONCILE progression sync: {prog_msg}")
@@ -459,7 +476,33 @@ class StateEngine:
             return f"ℹ️ RECONCILE: {resolved} still active on broker.{extra}"
         return f"✅ RECONCILE: {resolved} no longer active on broker; removed from local active book.{extra}"
 
+    def _settle_pending_before_exit(self, signal: TradeSignal) -> list[str]:
+        """An exit for a queued entry must cancel it and surface any hidden fill."""
+        symbol = str(signal.trading_symbol or "").strip()
+        if signal.action != "EXIT_ALL" or not symbol:
+            return []
+        cancel = getattr(self._trader, "cancel_pending_entries_for_symbol", None)
+        if not callable(cancel):
+            return []
+        channel_id = int(getattr(signal, "signal_channel_id", 0) or 0)
+        try:
+            if not self._pending_symbols_for_channel(channel_id):
+                return []
+            return [str(n) for n in (cancel(symbol, reason="EXIT", channel_id=channel_id) or [])]
+        except Exception as e:
+            logger.warning(f"[STAGE 3] Could not cancel pending {symbol} before exit: {e}")
+            return []
+
     def _handle_management(self, signal: TradeSignal) -> str | None:
+        notes = self._settle_pending_before_exit(signal)
+        if notes:
+            if not self._resolve_active_symbol(signal.trading_symbol):
+                return "\n".join(notes)
+            result = self._apply_management(signal)
+            return "\n".join([*notes, str(result or "")]).strip()
+        return self._apply_management(signal)
+
+    def _apply_management(self, signal: TradeSignal) -> str | None:
         symbol = signal.trading_symbol
         active = self._trader._load_active_trades()
         logger.info(f"[STAGE 3] {signal.action} requested for: {symbol}")
@@ -526,7 +569,7 @@ class StateEngine:
             logger.info(f"[STAGE 3] Forwarding TRAIL_SL {resolved} to executor.")
             trail_msg = self._trader.execute_trade(legacy)
             trail_text = str(trail_msg or "")
-            trail_ok = trail_text.startswith("📈 TRAIL SUCCESS") or trail_text.startswith("🧪 [DRY RUN] TRAIL_SL")
+            trail_ok = trail_text.startswith(("📈 TRAIL SUCCESS", "📈 TRAIL_SL SUCCESS")) or trail_text.startswith("🧪 [DRY RUN] TRAIL_SL")
 
             # Same reply can carry a runner target hint ("HOLD FOR X").
             # Apply target update only when trail SL succeeded.
@@ -795,7 +838,11 @@ class StateEngine:
 
     def _unresolved_management_message(self, action: str) -> str:
         active = self._trader._load_active_trades()
-        keys = [str(k) for k in (active or {}).keys() if str(k)]
+        channel = self._current_channel()
+        keys = [
+            str(k) for k in (active or {}).keys()
+            if str(k) and not (channel and is_book_key(str(k)) and channel_id_of(str(k)) not in (0, channel))
+        ]
         if not keys:
             return f"⚠️ {action}: no active trade to bind (instrument unresolved)."
         return (

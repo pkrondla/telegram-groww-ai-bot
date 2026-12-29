@@ -198,6 +198,10 @@ class TestDec24Execution(unittest.TestCase):
         t = _trader()
         t.place_entry_orders = True
         t.client = MagicMock()
+        t.client.get_order_status.return_value = {"order_status": "ACKED"}
+        t.client.cancel_order.side_effect = lambda **kw: setattr(
+            t.client.get_order_status, "return_value", {"order_status": "CANCELLED"}
+        )
         t._append_pending(
             {
                 "id": "lim1",

@@ -283,6 +283,9 @@ class TestDec23ExecutionAndBind(unittest.TestCase):
         t.client = MagicMock()
         t.place_entry_orders = True
         t.client.get_order_status.return_value = {"status": "OPEN"}
+        t.client.cancel_order.side_effect = lambda **kw: setattr(
+            t.client.get_order_status, "return_value", {"status": "CANCELLED"}
+        )
         t._order_status_filled = MagicMock(return_value=False)
         t._order_status_bad_terminal = MagicMock(return_value=False)
         t._append_pending(

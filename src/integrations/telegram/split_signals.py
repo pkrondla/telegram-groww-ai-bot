@@ -133,6 +133,24 @@ def looks_like_buy_candidate(text: str) -> bool:
     )
 
 
+_TRIGGER_HINT = re.compile(
+    r"(?:(?:PLEASE|PLS|PLZ|NOW)\s+)?(?:"
+    r"(?:WAIT|WAITING)\s+(?:FOR\s+)?(?:THE\s+)?(?:TRIGGER|BREAK\s*OUT|ENTRY\s+TRIGGER)"
+    r"|(?:TAKE\s+)?(?:ENTRY|BUY|ENTER)\s+(?:ONLY\s+)?AFTER\s+(?:THE\s+)?"
+    r"(?:TRIGGER|BREAK\s*OUT|BREAKING|BREAK)(?:\s+(?:OF\s+)?\d{4,6})?(?:\s+LEVEL)?"
+    r")(?:\s+(?:PLEASE|PLS|PLZ|ONLY))?"
+)
+
+
+def is_trigger_hint(text: str) -> bool:
+    """A short standalone instruction to wait for the entry trigger."""
+    raw = str(text or "").upper()
+    if len(raw) > 60 or "?" in raw:
+        return False
+    words = " ".join(re.sub(r"[^A-Z0-9]+", " ", raw).split())
+    return bool(words and _TRIGGER_HINT.fullmatch(words))
+
+
 def is_barrier(text: str) -> bool:
     return bool(
         re.search(
@@ -159,6 +177,10 @@ class Entry:
     stop_loss: float = 0.0
     targets: list[float] = field(default_factory=list)
     late: bool = False
+    trigger: bool = False
+    trigger_applied: bool = False
+    late_trigger: bool = False
+    text: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -171,6 +193,36 @@ class Fragment:
     levels: Levels
     owner: Entry | None = None
     discarded: bool = False
+
+
+def _norm(text) -> str:
+    return " ".join(str(text or "").upper().split())
+
+
+@dataclass(eq=False)
+class TriggerHint:
+    order: int
+    seq: int
+    received: float
+    sent: float | None
+    owner: Entry | None = None
+
+
+@dataclass(eq=False)
+class Turn:
+    """One channel message in that channel's execution order."""
+    order: int
+    seq: int
+    text: str
+    reply: bool
+    ancestors: list[str] = field(default_factory=list)
+    signal: object = None
+    parsed: asyncio.Event = field(default_factory=asyncio.Event)
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def release(self) -> None:
+        self.parsed.set()
+        self.done.set()
 
 
 def _f(value) -> float:
@@ -226,6 +278,61 @@ class SplitSignalCoordinator:
     def __init__(self):
         self.channels: dict[int, list] = {}
         self.seq = 0
+        self.turns: dict[int, list[Turn]] = {}
+
+    def add_turn(self, event) -> Turn:
+        self.seq += 1
+        turn = Turn(
+            order=int(getattr(event, "id", 0) or 0),
+            seq=self.seq,
+            text=_norm(getattr(event, "raw_text", "") or ""),
+            reply=bool(getattr(event, "is_reply", False)),
+        )
+        turns = [t for t in self.turns.get(int(event.chat_id), []) if not t.done.is_set()]
+        turns.append(turn)
+        self.turns[int(event.chat_id)] = turns
+        return turn
+
+    def _in_flight(self, channel: int, turn: Turn, *, earlier: bool) -> list[Turn]:
+        out = []
+        for other in self.turns.get(int(channel), []):
+            if other is turn or other.done.is_set():
+                continue
+            a, b = self.position(other, turn)
+            if (a < b) == earlier:
+                out.append(other)
+        return out
+
+    async def wait_turn(self, channel: int, turn: Turn, timeout: float = 90.0) -> bool:
+        """Let earlier messages from the same channel execute first."""
+        pending = [t.done.wait() for t in self._in_flight(channel, turn, earlier=True)]
+        if not pending:
+            return True
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def superseding_reply(self, channel: int, turn: Turn, timeout: float = 15.0):
+        """Find an already received reply that closes or replaces this unexecuted entry."""
+        later = [t for t in self._in_flight(channel, turn, earlier=False) if t.reply]
+        pending = [t.parsed.wait() for t in later if not t.parsed.is_set()]
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+        for other in later:
+            sig = other.signal
+            if sig is None or not any(f" {turn.text} " in f" {_norm(a)} " for a in other.ancestors):
+                continue
+            action = str(getattr(sig, "action", "") or "").upper()
+            if action in ("EXIT_ALL", "CANCEL_PENDING", "RECONCILE") or (
+                action == "BUY" and getattr(sig, "reentry", False)
+            ):
+                return sig
+        return None
 
     def _add(self, channel: int, item):
         now = time.monotonic()
@@ -250,7 +357,10 @@ class SplitSignalCoordinator:
         )
 
     def add_entry(self, event, *, eligible: bool = True, barrier: bool = False) -> Entry:
-        entry = Entry(**self._base(event), eligible=eligible, barrier=barrier)
+        entry = Entry(
+            **self._base(event), eligible=eligible, barrier=barrier,
+            text=_norm(getattr(event, "raw_text", "") or ""),
+        )
         if barrier:
             entry.valid = False
             entry.parsed.set()
@@ -259,6 +369,38 @@ class SplitSignalCoordinator:
 
     def add_fragment(self, event, levels: Levels) -> Fragment:
         return self._add(int(event.chat_id), Fragment(**self._base(event), levels=levels))
+
+    def add_trigger_hint(self, event) -> TriggerHint:
+        return self._add(int(event.chat_id), TriggerHint(**self._base(event)))
+
+    def claim_trigger(self, channel: int, hint: TriggerHint) -> Entry | None:
+        """Give the hint to the nearest valid buy signal."""
+        if hint.owner is not None:
+            return hint.owner
+        for entry in self.neighbors(channel, hint):
+            if entry.barrier or not entry.eligible or entry.valid is not True or entry.signal is None:
+                continue
+            hint.owner = entry
+            entry.trigger = True
+            return entry
+        return None
+
+    def claim_waiting_triggers(self, channel: int, entry: Entry) -> None:
+        for item in list(self.channels.get(int(channel), [])):
+            if isinstance(item, TriggerHint) and item.owner is None:
+                nearest = [e for e in self.neighbors(channel, item) if e.eligible]
+                if nearest and nearest[0] is entry:
+                    self.claim_trigger(channel, item)
+
+    def entry_by_text(self, channel: int, ancestors: list[str]) -> Entry | None:
+        wanted = " | ".join(f" {_norm(a)} " for a in ancestors)
+        for item in reversed(self.channels.get(int(channel), [])):
+            if (
+                isinstance(item, Entry) and item.eligible and item.valid is not False
+                and item.text and f" {item.text} " in wanted
+            ):
+                return item
+        return None
 
     @staticmethod
     def position(a, b) -> tuple[int, int]:
@@ -346,12 +488,15 @@ def track_listener_message(fn):
 
     @functools.wraps(fn)
     async def wrapper(self, event):
-        holder: list[Entry] = []
+        holder: list = []
         token = current_message.set(holder)
         try:
             return await fn(self, event)
         finally:
             for entry in holder:
+                if isinstance(entry, Turn):
+                    entry.release()
+                    continue
                 if entry.valid is None:
                     entry.valid = False
                 entry.parsed.set()

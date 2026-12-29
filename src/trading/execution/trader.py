@@ -42,6 +42,7 @@ from src.trading.execution.protection_fallback import (
     fallback_rearm,
     protection_lock,
     serialized_protection,
+    wait_for_broker,
 )
 
 
@@ -679,6 +680,60 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     return got
         return None
 
+    @staticmethod
+    def _order_payload(resp) -> dict:
+        if not isinstance(resp, dict):
+            return {}
+        inner = resp.get("payload")
+        return inner if isinstance(inner, dict) else resp
+
+    @classmethod
+    def _order_filled_qty(cls, resp) -> int:
+        """Quantity the broker reports as executed; never the requested quantity."""
+        qty = cls._walk_for_numeric_key(
+            resp,
+            {"filled_quantity", "filled_qty", "traded_quantity", "traded_qty",
+             "executed_quantity", "executed_qty"},
+        )
+        return max(0, int(qty or 0))
+
+    def _read_order_payload(self, segment: str, groww_order_id: str, *, detail_first: bool = False) -> dict:
+        names = ("get_order_detail", "get_order_status") if detail_first else ("get_order_status", "get_order_detail")
+        error = None
+        for name in names:
+            fn = getattr(self.client, name, None)
+            if not callable(fn):
+                continue
+            try:
+                resp = fn(segment=segment, groww_order_id=groww_order_id)
+            except Exception as e:
+                error = error or e
+                continue
+            if isinstance(resp, dict) and resp:
+                return resp
+        if error is not None:
+            raise error
+        return {}
+
+    def _with_partial_fill(self, segment: str, groww_order_id: str, resp: dict) -> dict:
+        """Check order details for a partial fill when a cancelled status omits quantities."""
+        if not self._order_status_bad_terminal(resp):
+            return resp
+        body = self._order_payload(resp)
+        if any(k in body for k in ("filled_quantity", "filled_qty", "traded_quantity", "executed_quantity")):
+            return resp
+        detail_fn = getattr(self.client, "get_order_detail", None)
+        if not callable(detail_fn):
+            return resp
+        try:
+            detail = detail_fn(segment=segment, groww_order_id=groww_order_id)
+        except Exception as e:
+            logger.debug(f"Order detail fetch failed for {groww_order_id}: {e}")
+            return resp
+        if isinstance(detail, dict) and self._order_status_bad_terminal(detail) and self._order_filled_qty(detail) > 0:
+            return detail
+        return resp
+
     def _fetch_order_fill(self, *, segment: str, groww_order_id: str, fallback_price: float, fallback_qty: int) -> dict:
         info = {
             "avg_price": float(fallback_price or 0),
@@ -687,42 +742,68 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         }
         if not self.client or not groww_order_id:
             return info
+        avg_keys = {
+            "average_price",
+            "avg_price",
+            "avgprice",
+            "averageprice",
+            "traded_price",
+            "trade_price",
+            "executed_price",
+            "fill_price",
+        }
+
+        def avg_of(resp) -> float:
+            value = self._walk_for_numeric_key(resp, {"average_fill_price", "avg_fill_price"})
+            if not value or value <= 0:
+                value = self._walk_for_numeric_key(resp, avg_keys)
+            return float(value) if value and value > 0 else 0.0
+
         try:
-            st = self.client.get_order_status(segment=segment, groww_order_id=groww_order_id)
-            avg = self._walk_for_numeric_key(
-                st,
-                {
-                    "average_price",
-                    "avg_price",
-                    "avgprice",
-                    "averageprice",
-                    "traded_price",
-                    "trade_price",
-                    "executed_price",
-                    "fill_price",
-                },
-            )
-            qty = self._walk_for_numeric_key(
-                st,
-                {
-                    "filled_quantity",
-                    "filled_qty",
-                    "traded_quantity",
-                    "traded_qty",
-                    "executed_quantity",
-                    "executed_qty",
-                    "quantity",
-                    "qty",
-                },
-            )
-            if avg is not None and avg > 0:
-                info["avg_price"] = float(avg)
+            st = self._read_order_payload(segment, groww_order_id)
+            avg = avg_of(st)
+            # Groww's status endpoint omits the price; the detail endpoint has average_fill_price.
+            detail_fn = getattr(self.client, "get_order_detail", None)
+            if avg <= 0 and st and callable(detail_fn):
+                def read_detail():
+                    nonlocal st, avg
+                    try:
+                        detail = detail_fn(segment=segment, groww_order_id=groww_order_id)
+                    except Exception as e:
+                        logger.debug(f"Order detail fetch failed for {groww_order_id}: {e}")
+                        return True
+                    if not isinstance(detail, dict) or not detail:
+                        return True
+                    st = detail
+                    avg = avg_of(detail)
+                    return avg > 0 or self._order_status_bad_terminal(detail)
+
+                if fallback_price > 0 and self._walk_order_status(st) is None and self._has_order_status(st):
+                    # A market order just placed may not have executed yet.
+                    wait_for_broker(read_detail, (0.4, 0.6, 1.0))
+                else:
+                    read_detail()
+            qty = self._order_filled_qty(st)
+            if qty <= 0 or (
+                fallback_qty > 0 and qty < fallback_qty
+                and self._has_order_status(st) and self._walk_order_status(st) is None
+            ):
+                # While the order is still executing, keep its full quantity.
+                qty = self._walk_for_numeric_key(st, {"quantity", "qty"})
+            if avg > 0:
+                info["avg_price"] = avg
+                info["price_confirmed"] = True
             if qty is not None and qty > 0:
                 info["filled_qty"] = int(qty)
             info["source"] = "order_status"
         except Exception as e:
             logger.debug(f"Fill fetch failed for {groww_order_id}: {e}")
         return info
+
+    @classmethod
+    def _has_order_status(cls, resp) -> bool:
+        body = cls._order_payload(resp)
+        return bool(body.get("order_status") or body.get("status"))
 
     @classmethod
     def _infer_exit_fill_from_history_payload(cls, *, symbol: str, entry_side: str, payload) -> dict | None:
@@ -794,8 +875,10 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             if not good_status and status_keys.intersection(set(node.keys())):
                 continue
 
-            avg = cls._walk_for_numeric_key(node, avg_keys) or 0.0
-            qty = cls._walk_for_numeric_key(node, qty_keys) or 0.0
+            avg = cls._walk_for_numeric_key(node, {"average_fill_price"}) or 0.0
+            if avg <= 0:
+                avg = cls._walk_for_numeric_key(node, avg_keys) or 0.0
+            qty = cls._order_filled_qty(node) or cls._walk_for_numeric_key(node, qty_keys) or 0.0
             if avg <= 0 or qty <= 0:
                 continue
             fills.append(
@@ -2328,6 +2411,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             nrec["protection_armed_date"] = today
             self._persist_active_trade_record(key, nrec)
             logger.info(f"[REARM] Skip {symbol}: broker OCO already complete (SL + target present).")
+            self._signal_channel.rearm_already_complete = True
             return False, None
 
         raw_true_sl = float(self._num_or(rec_norm.get("sl_true"), rec_norm.get("stop_loss")))
@@ -3021,6 +3105,18 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
 
         merged_legs = self._merge_oco_legs_preserving_filled(prev_legs, synced_legs)
         filled_idx = self._filled_target_indices(rec_norm, int(abs(open_qty or 0)))
+        # A dead OCO whose quantity has already left the position is a fill, not protection to replace.
+        closed_qty = int(self._num_or(rec_norm.get("entry_qty"), 0)) - int(abs(open_qty or 0))
+        if open_qty and closed_qty > 0:
+            for leg in sorted(merged_legs, key=lambda x: int(self._num_or(x.get("target_index"), 0))):
+                leg_qty = int(self._num_or(leg.get("qty"), 0))
+                dead = str(leg.get("status") or "").upper() in ("STALE", "BROKEN")
+                if leg_qty > 0 and leg_qty <= closed_qty and (
+                    str(leg.get("status") or "").upper() == "FILLED"
+                    or (dead and int(self._num_or(leg.get("target_index"), 0)) in filled_idx)
+                ):
+                    leg["status"] = "FILLED"
+                    closed_qty -= leg_qty
         merged_idx = {int(self._num_or(l.get("target_index"), 0)) for l in merged_legs}
         for pl in self._sorted_protection_plan_legs(rec_norm):
             idx = int(self._num_or(pl.get("target_index"), 0))
@@ -4021,7 +4117,10 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             return None
         fallback = self._pf_find(resolved)
         if fallback:
-            self._pf_sync(fallback)
+            if int(forced_touch or 0) > 0:
+                self._pf_channel_touch(fallback, int(forced_touch))
+            else:
+                self._pf_sync(fallback)
             return None
         rec = self._get_active_trade_record(resolved)
         if not rec:
@@ -4338,8 +4437,38 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             return False
         return t1 > 0 and price >= t1
 
+    @staticmethod
+    def _buy_at_or_below_stop(trade_data: dict, ltp: float) -> bool:
+        if (trade_data.get("action") or "BUY").upper() != "BUY" or trade_data.get("spread_leg"):
+            return False
+        try:
+            stop = float(trade_data.get("stop_loss") or 0.0)
+            price = float(ltp or 0.0)
+        except (TypeError, ValueError):
+            return False
+        return stop > 0 and 0 < price <= stop
+
+    def _hold_as_breakout_below_stop(self, trade_data: dict, symbol: str, ltp: float) -> bool:
+        """Turn a BUY priced at or below its stop into a wait-for-trigger entry."""
+        low = float(self._range_low(trade_data) or 0.0)
+        stop = float(trade_data.get("stop_loss") or 0.0)
+        if low <= stop:
+            return False
+        trade_data["entry_style"] = "BREAKOUT"
+        trade_data.pop("limit_price_override", None)
+        trigger, cap = self._breakout_entry_bounds(trade_data)
+        trade_data["entry_range"] = [trigger, cap]
+        trade_data["buy_range_min"] = trigger
+        trade_data["buy_range_max"] = cap
+        logger.info(
+            f"[STAGE 4] {symbol}: LTP {ltp} is at/below SL {stop}; holding as a breakout at {trigger}."
+        )
+        return True
+
     def _ltp_ready_for_entry(self, trade_data: dict, ltp: float) -> bool:
         if not ltp:
+            return False
+        if self._buy_at_or_below_stop(trade_data, ltp):
             return False
         action = (trade_data.get("action") or "BUY").upper()
         if action == "BUY" and self._is_breakout_entry(trade_data):
@@ -4359,6 +4488,14 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             td = item.get("trade_data") if isinstance(item.get("trade_data"), dict) else {}
             if self._is_breakout_entry(td):
                 return True
+            if item.get("kind") == "limit_single":
+                # Notice fills and finish unconfirmed cancellations promptly.
+                try:
+                    fresh = time.time() - float(item.get("created_at") or 0) < 60
+                except (TypeError, ValueError):
+                    fresh = False
+                if fresh or item.get("cancel_requested") or item.get("marketable"):
+                    return True
             if item.get("kind") == "spread":
                 for leg in item.get("legs") or []:
                     if isinstance(leg, dict) and self._is_breakout_entry(leg):
@@ -4458,20 +4595,157 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             return w_ex, w_sym, w_seg, float(w_ltp)
         return exchange, found_symbol, segment, ltp
 
-    def _cancel_pending_limit_order(self, item: dict, reason: str = "") -> None:
+    @staticmethod
+    def _pending_item_channel(item: dict) -> int:
+        try:
+            return int(item.get("signal_channel_id") or (item.get("trade_data") or {}).get("signal_channel_id") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _store_pending_item(self, item: dict | None, key: str) -> None:
+        """Replace one queued item, or remove it when item is None."""
+        if not key:
+            return
+        with self._pending_lock:
+            current = self._load_pending()
+            out = []
+            for row in current:
+                if isinstance(row, dict) and str(row.get("id") or "") == key:
+                    if item is not None:
+                        out.append(item)
+                    continue
+                out.append(row)
+            self._save_pending(out)
+
+    def _current_pending_item(self, item: dict) -> dict | None:
+        key = str(item.get("id") or "")
+        if not key:
+            return item
+        for row in self._load_pending():
+            if isinstance(row, dict) and str(row.get("id") or "") == key:
+                return row
+        return None
+
+    def _adopt_limit_fill(self, item: dict, payload: dict | None = None) -> str:
+        """Record and protect the executed part of a queued limit entry."""
+        td = copy.deepcopy(item.get("trade_data") or {})
+        merge_entry_data(td)
+        oid = str(item.get("groww_order_id") or "")
+        if payload is not None and not self._order_status_filled(payload):
+            partial = self._order_filled_qty(payload)
+            if partial > 0:
+                td["quantity"] = partial
+                td["partial_limit_fill"] = True
+        previous = self.current_signal_channel()
+        channel = self._pending_item_channel(item)
+        if channel:
+            self.bind_signal_channel(channel)
+        try:
+            exchange = item.get("exchange") or "NSE"
+            return self._after_limit_order_filled(
+                td, exchange, item.get("trading_symbol") or td.get("trading_symbol"),
+                item.get("segment"), entry_order_id=oid,
+            )
+        finally:
+            self.bind_signal_channel(previous)
+
+    @staticmethod
+    def _pending_from_previous_day(item: dict) -> bool:
+        try:
+            created = float(item.get("created_at") or 0)
+        except (TypeError, ValueError):
+            return False
+        if created <= 0:
+            return False
+        ist = pytz.timezone("Asia/Kolkata")
+        return datetime.datetime.fromtimestamp(created, ist).date() < datetime.datetime.now(ist).date()
+
+    def _cancel_pending_limit_order(self, item: dict, reason: str = "", *, defer_fill: bool = False) -> tuple[str, str]:
+        """Cancel a queued limit and confirm the result with the broker.
+
+        Returns ("cancelled" | "filled" | "unconfirmed", message). A fill is recorded
+        and protected. On "unconfirmed" the item is marked so the watcher retries;
+        the caller must keep it queued.
+        """
         if not isinstance(item, dict) or item.get("kind") != "limit_single":
-            return
-        if not (self.place_entry_orders and self.client):
-            return
+            return "cancelled", ""
+        if not self.place_entry_orders:
+            return "cancelled", ""
         oid = item.get("groww_order_id")
         seg = item.get("segment")
-        if not (oid and seg):
-            return
-        try:
-            self.client.cancel_order(groww_order_id=oid, segment=seg)
-        except Exception as ce:
-            logger.debug(f"Cancel pending limit on {reason or 'clear'}: {ce}")
+        if not (oid and seg) or (not self.client and getattr(self, "dry_run", False)):
+            return "cancelled", ""
+        label = self._pending_item_display_symbol(item) or "pending entry"
+        state = {"payload": {}, "error": ""}
 
+        def read() -> bool:
+            try:
+                state["payload"] = self._read_order_payload(seg, oid)
+            except Exception as e:
+                state["payload"] = {}
+                state["error"] = str(e)
+                return False
+            if state["payload"]:
+                state["seen"] = True
+            return self._walk_order_status(state["payload"]) is not None
+
+        settled = False
+        if self.client:
+            settled = read()
+            if not settled:
+                first_error = state["error"]
+                cancel_error = ""
+                try:
+                    self.client.cancel_order(groww_order_id=oid, segment=seg)
+                except Exception as ce:
+                    cancel_error = str(ce)
+                    logger.warning(f"[PENDING] Cancel {label} order {oid} on {reason or 'clear'} failed: {ce}")
+                state["error"] = ""
+                if cancel_error or first_error:
+                    settled = read()
+                else:
+                    settled = wait_for_broker(read)
+                state["error"] = state["error"] or cancel_error
+        else:
+            state["error"] = "Groww client unavailable"
+
+        payload = state["payload"]
+        if settled:
+            payload = self._with_partial_fill(seg, oid, payload)
+            filled = self._order_status_filled(payload) or self._order_filled_qty(payload) > 0
+            if not filled:
+                item.pop("cancel_requested", None)
+                return "cancelled", ""
+            if defer_fill:
+                item["cancel_requested"] = item.get("cancel_requested") or (reason or "cancel")
+                return "unconfirmed", ""
+            try:
+                msg = self._adopt_limit_fill(item, payload)
+            except Exception as e:
+                logger.error(f"[PENDING] Could not record fill of {label} order {oid}: {e}", exc_info=True)
+                state["error"] = str(e)
+            else:
+                logger.warning(f"[PENDING] {label} order {oid} filled before cancel ({reason or 'clear'}).")
+                return "filled", (
+                    f"⚠️ {label}: limit order {oid} had already filled before it could be cancelled"
+                    + (f" ({reason})" if reason else "") + f". Recorded the position.\n{msg}"
+                )
+        elif self.client and self._pending_from_previous_day(item) and (
+            self._is_stale_oco_error(state["error"]) or (state["error"] and not state.get("seen"))
+        ):
+            logger.warning(f"[PENDING] Dropping expired DAY order {oid} for {label}: {state['error']}")
+            return "cancelled", ""
+
+        item["cancel_requested"] = item.get("cancel_requested") or (reason or "cancel")
+        body = self._order_payload(payload)
+        detail = state["error"] or str(body.get("order_status") or body.get("status") or "unknown status")
+        logger.warning(f"[PENDING] Cancellation unconfirmed for {label} order {oid}: {detail}")
+        return "unconfirmed", (
+            f"⚠️ {label}: cancellation of limit order {oid} is not confirmed ({detail}). "
+            "The bot will keep checking and will protect any fill."
+        )
+
+    @serialized_protection
     def cancel_pending_entries_for_symbol(
         self,
         symbol: str,
@@ -4511,8 +4785,24 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             )
             if not matched:
                 continue
-            self._cancel_pending_limit_order(item, reason=reason or "T1")
             kid = str(item.get("id") or "")
+            # Reconcile removes the closed record after this call, so let the watcher adopt fills.
+            defer = reason == "RECONCILE_FLAT"
+            item.pop("hold_for_trigger", None)
+            outcome, note = self._cancel_pending_limit_order(item, reason=reason or "T1", defer_fill=defer)
+            if outcome == "unconfirmed":
+                self._store_pending_item(item, kid)
+                if note:
+                    notes.append(note)
+                    if reason in ("EXIT_ALL", "RECONCILE_FLAT"):
+                        self._pf_alert({}, note)
+                continue
+            if outcome == "filled":
+                self._store_pending_item(None, kid)
+                notes.append(note)
+                if reason == "EXIT_ALL":
+                    self._pf_alert({}, note)
+                continue
             if kid:
                 cancelled_ids.add(kid)
             label = psym or want or "pending entry"
@@ -5793,7 +6083,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         raw = str(text or "")
         if not raw.strip():
             return 0
-        upper = raw.upper()
+        upper = re.sub(r"\b([123])\s+(ST|ND|RD)\b", r"\1\2", raw.upper())
         hit_or_done = bool(
             re.search(r"\b(?:HITS?|DONE|ACHIEVED|REACHED)\b", upper)
         )
@@ -6499,12 +6789,17 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     rec_rearm = dict(rec)
                     rec_rearm["stop_loss"] = float(sl_true)
                     rec_rearm["protection_armed_date"] = ""
+                    self._signal_channel.rearm_already_complete = False
                     ok, alert = self._rearm_oco_for_open_position(symbol, rec_rearm, pos or {}, force=True)
+                    already = getattr(self._signal_channel, "rearm_already_complete", False)
+                    self._signal_channel.rearm_already_complete = False
                     self._update_active_trade_levels(symbol, vol_sl_rearm_done_for=today)
                     if ok:
                         lines.append(
                             f"VOL_SL REARM: {symbol} OCO re-armed sl_true={sl_true}.{drop_warn}"
                         )
+                    elif already and not alert:
+                        lines.append(f"VOL_SL REARM: {symbol} OCO protection is already in place.")
                     else:
                         msg = alert or "re-arm did not complete"
                         lines.append(f"VOL_SL REARM failed for {symbol}: {msg}{drop_warn}")
@@ -7112,15 +7407,97 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
 
     def clear_pending_entries(self) -> int:
         """Clear pending entry queue and return number of removed items."""
-        with self._pending_lock:
-            items = self._load_pending()
+        with protection_lock(self):
+            with self._pending_lock:
+                items = self._load_pending()
+                self._pending_epoch = int(self._pending_epoch or 0) + 1
+                self._save_pending([
+                    item for item in items
+                    if isinstance(item, dict) and item.get("kind") == "limit_single"
+                ])
             removed = len(items)
             for item in items:
-                if isinstance(item, dict):
-                    self._cancel_pending_limit_order(item, reason="CLEAR PENDING")
-            self._pending_epoch = int(self._pending_epoch or 0) + 1
-            self._save_pending([])
+                if not isinstance(item, dict) or item.get("kind") != "limit_single":
+                    continue
+                outcome, note = self._cancel_pending_limit_order(item, reason="CLEAR PENDING")
+                kid = str(item.get("id") or "")
+                if note:
+                    self._pf_alert({}, note)
+                if outcome == "unconfirmed" and kid:
+                    self._store_pending_item(item, kid)
+                    removed -= 1
+                    continue
+                if kid:
+                    self._store_pending_item(None, kid)
+                else:
+                    with self._pending_lock:
+                        self._save_pending([r for r in self._load_pending() if r != item])
             return removed
+
+    @serialized_protection
+    def hold_pending_for_trigger(self, split_id: str, channel_id: int = 0) -> str | None:
+        """Apply a late 'wait for trigger' to the entry created by one signal."""
+        if not split_id:
+            return None
+        for item in self._load_pending():
+            if not isinstance(item, dict):
+                continue
+            td = item.get("trade_data")
+            if not isinstance(td, dict) or str(td.get("split_signal_id") or "") != split_id:
+                continue
+            if item.get("cancel_requested") or (td.get("action") or "BUY").upper() != "BUY":
+                return None
+            symbol = str(item.get("trading_symbol") or td.get("trading_symbol") or "")
+            bounds = self._breakout_entry_bounds(td)
+            if not bounds:
+                return None
+            merge_entry_data(td)
+            kid = str(item.get("id") or "")
+            if item.get("kind") == "limit_single":
+                ltp = float(self._fetch_ltp(item.get("exchange"), symbol, item.get("segment")) or 0.0)
+                if ltp >= bounds[0] or float(item.get("limit_price") or 0) < ltp:
+                    self._store_pending_item(item, kid)
+                    return None
+                if ltp <= 0:
+                    td["late_trigger"] = True
+                    self._store_pending_item(item, kid)
+                    return None
+                outcome = self._convert_limit_to_trigger(item, "trigger hint")
+                note = item.pop("_convert_note", "")
+                self._store_pending_item(None if outcome == "filled" else item, kid)
+                return note or None
+            if item.get("kind") == "single":
+                self._mark_trigger_entry(td)
+                self._store_pending_item(item, kid)
+        return None
+
+    def _mark_trigger_entry(self, td: dict) -> None:
+        td["entry_style"] = "BREAKOUT"
+        td.pop("limit_price_override", None)
+        bounds = self._breakout_entry_bounds(td)
+        if bounds:
+            td["entry_range"] = [bounds[0], bounds[1]]
+            td["buy_range_min"], td["buy_range_max"] = bounds
+
+    def _convert_limit_to_trigger(self, item: dict, reason: str) -> str:
+        """Cancel a resting limit and, when nothing filled, queue it as a trigger."""
+        previous_cancel = item.get("cancel_requested")
+        outcome, note = self._cancel_pending_limit_order(item, reason=reason)
+        if outcome == "cancelled":
+            td = item.get("trade_data") or {}
+            self._mark_trigger_entry(td)
+            item["trade_data"] = td
+            item["kind"] = "single"
+            for key in ("groww_order_id", "limit_price", "marketable", "hold_for_trigger", "cancel_notified"):
+                item.pop(key, None)
+            note = (
+                f"⏳ {item.get('trading_symbol')}: limit buy cancelled; "
+                f"now waiting for trigger {self._range_low(td)}."
+            )
+        elif outcome == "unconfirmed" and not previous_cancel:
+            item["hold_for_trigger"] = True
+        item["_convert_note"] = note
+        return outcome
 
     @staticmethod
     def _index_monthly_alpha_variant(symbol: str) -> str | None:
@@ -8064,6 +8441,10 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                         "order_state",
                     ) and isinstance(v, str):
                         u = v.upper()
+                        if "CANCEL" in u and any(w in u for w in ("REQUEST", "PENDING", "INITIATED")):
+                            return None
+                        if "PARTIAL" in u and not any(b in u for b in bad_kw):
+                            return None
                         if any(b in u for b in bad_kw):
                             return "bad"
                         if any(g in u for g in good_kw):
@@ -8524,10 +8905,11 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             entry_order_id=str(order_id or ""),
             entry_avg_price=float(fill.get("avg_price") or 0.0),
         )
+        shown_price = fill.get("avg_price") if fill.get("price_confirmed") else ltp
         if oco_line:
             sizing_line = self._sizing_line(trade_data, qty=int(quantity))
-            rr_line = self._risk_reward_line(trade_data, qty=quantity, entry_ref=float(ltp or 0.0))
-            return f"✅ SUCCESS: {action} {symbol} @ {ltp}.\n{sizing_line}\n{oco_line}\n{rr_line}"
+            rr_line = self._risk_reward_line(trade_data, qty=quantity, entry_ref=float(shown_price or 0.0))
+            return f"✅ SUCCESS: {action} {symbol} @ {shown_price}.\n{sizing_line}\n{oco_line}\n{rr_line}"
         # More explicit operator message for why OCO wasn't attached.
         reason = "OCO not attached"
         if trade_data.get("spread_leg"):
@@ -8549,7 +8931,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 reason = "missing/zero SL"
             elif tgt <= 0:
                 reason = "missing/zero target"
-        return f"✅ SUCCESS: {action} {symbol} @ {ltp}. (No OCO — {reason}.)"
+        return f"✅ SUCCESS: {action} {symbol} @ {shown_price}. (No OCO — {reason}.)"
 
     @serialized_protection
     @split_entry_context
@@ -8585,6 +8967,8 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 fallback_price=float(ltp or 0.0),
                 fallback_qty=int(trade_data.get("quantity") or 0),
             )
+            if trade_data.get("partial_limit_fill"):
+                fill = dict(fill, filled_qty=int(trade_data.get("quantity") or 0))
             # Persist the filled LIMIT entry immediately even if OCO is not attached.
             try:
                 lim_qty = int(fill.get("filled_qty") or trade_data.get("quantity") or 0)
@@ -8621,13 +9005,14 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 qty=int(fill.get("filled_qty") or trade_data.get("quantity") or 0),
                 entry_ref=float(fill.get("avg_price") or ltp or 0.0),
             )
+            shown_price = fill.get("avg_price") if fill.get("price_confirmed") else f"~{ltp}"
             if oco_line:
                 sizing_line = self._sizing_line(
                     trade_data,
                     qty=int(fill.get("filled_qty") or trade_data.get("quantity") or 0),
                 )
-                return f"✅ LIMIT BUY filled {symbol} @ ~{ltp}.\n{sizing_line}\n{oco_line}\n{rr_line}"
-            return f"✅ LIMIT BUY filled {symbol} @ ~{ltp}. (No OCO.)"
+                return f"✅ LIMIT BUY filled {symbol} @ {shown_price}.\n{sizing_line}\n{oco_line}\n{rr_line}"
+            return f"✅ LIMIT BUY filled {symbol} @ {shown_price}. (No OCO.)"
         return f"✅ LIMIT {action} filled {symbol} @ ~{ltp}."
 
     @serialized_protection
@@ -8716,6 +9101,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             "groww_order_id": oid,
             "limit_price": lim,
             "signal_channel_id": channel_id,
+            "marketable": bool(action == "BUY" and observed_ltp and float(lim) >= float(observed_ltp)),
         }
         self._append_pending(item)
         ltp_text = f" | LTP={float(observed_ltp):.2f}" if observed_ltp is not None else ""
@@ -8771,36 +9157,61 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             except (TypeError, ValueError, AttributeError):
                 pending_channel = 0
             self.bind_signal_channel(pending_channel)
+
+            def drop(reason: str, message: str, p=p) -> None:
+                if p.get("kind") != "limit_single" or not p.get("groww_order_id") or not self.place_entry_orders:
+                    if message:
+                        out.append(message)
+                    return
+                with protection_lock(self):
+                    current = self._current_pending_item(p)
+                    if current is None:
+                        return
+                    if p.get("hold_for_trigger") and reason == p.get("cancel_requested"):
+                        outcome = self._convert_limit_to_trigger(p, reason)
+                        note = p.pop("_convert_note", "")
+                    else:
+                        p.pop("hold_for_trigger", None)
+                        outcome, note = self._cancel_pending_limit_order(p, reason=reason)
+                        if outcome == "cancelled":
+                            note = message
+                    if outcome == "unconfirmed":
+                        if note and not p.get("cancel_notified"):
+                            out.append(note)
+                            p["cancel_notified"] = True
+                        self._store_pending_item(p, str(p.get("id") or ""))
+                        kept.append(p)
+                        return
+                    if p.get("kind") == "single":
+                        self._store_pending_item(p, str(p.get("id") or ""))
+                        kept.append(p)
+                    else:
+                        self._store_pending_item(None, str(p.get("id") or ""))
+                    if note:
+                        out.append(note)
+
             blocked = self._pending_fno_block_reason(p) or Config.queued_entry_fill_block_reason(p)
             if blocked:
                 kid = p.get("id", "?")
-                if p.get("kind") == "limit_single" and self.place_entry_orders and self.client:
-                    oid = p.get("groww_order_id")
-                    seg = p.get("segment")
-                    if oid and seg:
-                        try:
-                            self.client.cancel_order(groww_order_id=oid, segment=seg)
-                        except Exception as ce:
-                            logger.debug(f"Cancel limit on entry gate: {ce}")
                 psym = self._pending_item_display_symbol(p) or "pending entry"
-                out.append(f"⏭️ {blocked} — dropped queued {psym} (queue id={kid}).")
+                p.pop("hold_for_trigger", None)
+                drop("entry gate", f"⏭️ {blocked} — dropped queued {psym} (queue id={kid}).")
                 continue
             exp = float(p.get("expires_at", 0))
             if now > exp:
                 kid = p.get("id", "?")
-                if p.get("kind") == "limit_single" and self.place_entry_orders and self.client:
-                    oid = p.get("groww_order_id")
-                    seg = p.get("segment")
-                    if oid and seg:
-                        try:
-                            self.client.cancel_order(groww_order_id=oid, segment=seg)
-                        except Exception as ce:
-                            logger.debug(f"Cancel limit on expiry: {ce}")
                 psym = self._pending_item_display_symbol(p)
+                p.pop("hold_for_trigger", None)
                 if psym:
-                    out.append(f"⌛ Pending entry expired — symbol: {psym} (queue id={kid}).")
+                    drop("expiry", f"⌛ Pending entry expired — symbol: {psym} (queue id={kid}).")
                 else:
-                    out.append(f"⌛ Pending entry expired (queue id={kid}).")
+                    drop("expiry", f"⌛ Pending entry expired (queue id={kid}).")
+                continue
+            if p.get("cancel_requested"):
+                why = str(p.get("cancel_requested"))
+                psym = self._pending_item_display_symbol(p) or "pending entry"
+                p["cancel_notified"] = True
+                drop(why, f"⌛ Cancelled pending entry for {psym} ({why}).")
                 continue
             kind = p.get("kind")
             try:
@@ -8815,31 +9226,50 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     ltp = self._fetch_ltp(ex, sym, seg) if ex and sym and seg else 0.0
                     skip_reason = self._pending_skip_reason(td, str(sym), float(ltp or 0.0)) if ltp else None
                     if skip_reason:
-                        if self.place_entry_orders and self.client and oid and seg:
-                            try:
-                                self.client.cancel_order(groww_order_id=oid, segment=seg)
-                            except Exception as ce:
-                                logger.debug(f"Cancel limit after T1: {ce}")
                         logger.info(f"[PENDING] {skip_reason}")
-                        out.append(skip_reason)
+                        drop("T1 passed", skip_reason)
                         continue
                     if not self.client:
                         kept.append(p)
                         continue
                     try:
-                        st = self.client.get_order_status(segment=seg, groww_order_id=oid)
+                        st = self._read_order_payload(seg, oid)
                     except Exception as e:
                         logger.warning(f"Order status error: {e}")
                         kept.append(p)
                         continue
-                    if self._order_status_filled(st):
-                        p["status"] = "FILLED_UNPROTECTED"
-                        p["entry_order_id"] = str(oid)
-                        msg = self._after_limit_order_filled(td, ex, sym, seg, entry_order_id=str(oid))
+                    st = self._with_partial_fill(seg, oid, st) if isinstance(st, dict) else st
+                    if self._order_status_filled(st) or (
+                        self._order_status_bad_terminal(st) and self._order_filled_qty(st) > 0
+                    ):
+                        with protection_lock(self):
+                            current = self._current_pending_item(p)
+                            if current is None:
+                                continue
+                            msg = self._adopt_limit_fill(current, st)
+                            self._store_pending_item(None, str(p.get("id") or ""))
                         out.append(msg)
                     elif self._order_status_bad_terminal(st):
                         blob = self._order_status_upper_blob(st)[:180]
                         out.append(f"❌ Limit order ended ({oid}): {blob}")
+                    elif (td.get("action") or "BUY").upper() == "BUY" and (
+                        (self._buy_at_or_below_stop(td, ltp) and float(self._range_low(td) or 0) > float(td.get("stop_loss") or 0))
+                        or (td.get("late_trigger") and 0 < float(ltp or 0) < float(self._range_low(td) or 0))
+                    ):
+                        with protection_lock(self):
+                            if self._current_pending_item(p) is None:
+                                continue
+                            outcome = self._convert_limit_to_trigger(p, "hold for trigger")
+                            note = p.pop("_convert_note", "")
+                            if outcome == "unconfirmed":
+                                p["cancel_notified"] = True
+                            if outcome != "filled":
+                                self._store_pending_item(p, str(p.get("id") or ""))
+                                kept.append(p)
+                            else:
+                                self._store_pending_item(None, str(p.get("id") or ""))
+                        if note:
+                            out.append(note)
                     else:
                         kept.append(p)
                 elif kind == "single":
@@ -8861,14 +9291,32 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                             continue
                         out.append(self._retry_protection_for_symbol(str(sym), td))
                         continue
+                    if td.get("late_trigger") and not self._is_breakout_entry(td):
+                        self._mark_trigger_entry(td)
+                    if ltp and not self._is_breakout_entry(td) and self._buy_at_or_below_stop(td, ltp):
+                        self._hold_as_breakout_below_stop(td, str(sym), float(ltp))
                     if ltp and self._ltp_ready_for_entry(td, ltp):
-                        if self._is_breakout_entry(td):
-                            t1 = self._first_target_price(td)
-                            logger.info(
-                                f"[PENDING] {sym}: triggered, LTP={ltp} < T1={t1} — entering."
-                            )
-                        msg = self._finalize_option_order(td, ex, sym, seg, ltp=ltp)
-                        p["status"] = "FILLED_UNPROTECTED"
+                        # A cancel or re-entry may have removed this item during the poll.
+                        with protection_lock(self):
+                            current = self._current_pending_item(p)
+                            if current is None:
+                                logger.info(f"[PENDING] {sym}: removed during poll; not entering.")
+                                continue
+                            if not self._is_breakout_entry(td) and (
+                                td.get("late_trigger") or (current.get("trade_data") or {}).get("late_trigger")
+                            ):
+                                self._mark_trigger_entry(td)
+                                if not self._ltp_ready_for_entry(td, ltp):
+                                    kept.append(p)
+                                    continue
+                            if self._is_breakout_entry(td):
+                                t1 = self._first_target_price(td)
+                                logger.info(
+                                    f"[PENDING] {sym}: triggered, LTP={ltp} < T1={t1} — entering."
+                                )
+                            msg = self._finalize_option_order(td, ex, sym, seg, ltp=ltp)
+                            p["status"] = "FILLED_UNPROTECTED"
+                            self._store_pending_item(None, str(p.get("id") or ""))
                         out.append(f"✅ Queued entry filled: {msg}")
                     elif not ltp:
                         logger.warning(
@@ -8951,10 +9399,23 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 for item in current
                 if isinstance(item, dict) and item.get("id")
             }
-            kept_still = [
-                item for item in kept
-                if isinstance(item, dict) and str(item.get("id") or "") in current_ids
-            ]
+            current_map = {
+                str(item.get("id")): item
+                for item in current
+                if isinstance(item, dict) and item.get("id")
+            }
+            # Keep cancellations or conversions made by another thread during this poll.
+            kept_still = []
+            for item in kept:
+                kid = str(item.get("id") or "") if isinstance(item, dict) else ""
+                if kid not in current_ids:
+                    continue
+                latest = current_map[kid]
+                if (latest.get("cancel_requested") and not item.get("cancel_requested")) or (
+                    item.get("kind") == "limit_single" and latest.get("kind") != "limit_single"
+                ):
+                    item = latest
+                kept_still.append(item)
             newcomers = [
                 item for item in current
                 if isinstance(item, dict) and item.get("id") and str(item.get("id")) not in started_ids
@@ -9366,9 +9827,15 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 "Signal ignored."
             )
         if pending_slice and reentry:
-            self.cancel_pending_entries_for_symbol(
+            notes = self.cancel_pending_entries_for_symbol(
                 found_symbol, reason="REENTRY", channel_id=channel_id
-            )
+            ) or []
+            if self.has_open_slice(channel_id, found_symbol) or self.has_pending_slice(channel_id, found_symbol):
+                logger.warning(f"[STAGE 4] Re-entry for {found_symbol} blocked: earlier entry filled or is unconfirmed.")
+                return "\n".join(
+                    [f"⚠️ DUPLICATE: {found_symbol} earlier entry filled or its cancellation is unconfirmed. "
+                     "Re-entry ignored."] + list(notes)
+                )
             logger.info(
                 f"[STAGE 4] Re-entry replaced pending setup for {found_symbol} on channel {channel_id}."
             )
@@ -9389,6 +9856,30 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} already at/above T1={t1:.2f}."
             )
 
+        hold_note = ""
+        if (
+            action == "BUY"
+            and self._buy_at_or_below_stop(trade_data, float(ltp))
+            and not (
+                self._is_breakout_entry(trade_data)
+                and float(self._range_low(trade_data) or 0) > float(trade_data.get("stop_loss") or 0)
+            )
+        ):
+            stop = float(trade_data.get("stop_loss") or 0.0)
+            hold_note = f"⏭️ {found_symbol}: LTP={float(ltp):.2f} is at/below SL={stop:.2f}."
+            if not Config.ENTRY_QUEUE_ENABLED or not self._hold_as_breakout_below_stop(
+                trade_data, found_symbol, float(ltp)
+            ):
+                logger.info(f"[STAGE 4] SKIP BUY {found_symbol}: LTP {ltp} at/below SL {stop}.")
+                return f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} is at/below SL={stop:.2f}."
+
+        # "Wait for trigger" only matters below the entry price; above it the limit still applies.
+        if action == "BUY" and trade_data.get("late_trigger") and not self._is_breakout_entry(trade_data):
+            if float(ltp) < float(self._range_low(trade_data) or 0):
+                self._mark_trigger_entry(trade_data)
+                logger.info(f"[STAGE 4] {found_symbol}: separate trigger message; waiting for {low}.")
+            trade_data.pop("late_trigger", None)
+
         if action == "BUY" and self._is_breakout_entry(trade_data):
             bounds = self._breakout_entry_bounds(trade_data)
             if bounds:
@@ -9399,7 +9890,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 low, high = trigger, cap
                 t1 = self._first_target_price(trade_data)
                 logger.info(
-                    f"[STAGE 4] BREAKOUT entry {found_symbol}: trigger={trigger} buffer_cap={cap} "
+                    f"[STAGE 4] BREAKOUT entry {found_symbol}: trigger={trigger} "
                     f"T1={t1} LTP={ltp}"
                 )
                 if float(ltp) < trigger:
@@ -9407,9 +9898,10 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                         f"[STAGE 4] LTP {ltp} is below breakout trigger {trigger} — waiting, no limit buy."
                     )
                     if Config.ENTRY_QUEUE_ENABLED:
-                        return self._queue_single(
+                        queued = self._queue_single(
                             trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
                         )
+                        return f"{hold_note} Entry held until price reaches the trigger.\n{queued}" if hold_note else queued
                     return (
                         f"⏳ SKIP: BUY {found_symbol} @ {ltp} is below breakout trigger {trigger}."
                     )
@@ -9937,7 +10429,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                         recovered = self._retry_management_after_stale_oco(
                             symbol,
                             trade_data,
-                            rec0,
+                            rec_active,
                             reason="stale OCO detected during TRAIL_SL",
                         )
                         if recovered:

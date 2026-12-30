@@ -316,9 +316,10 @@ class Config:
     SIZE_ADVISORY_TTL_SEC = max(60, int(os.getenv("SIZE_ADVISORY_TTL_SEC", "900")))
 
     # Single-leg only: place a broker LIMIT at range edge and poll order status (spreads still use LTP queue)
-    # BUY → limit price = range low; SELL → limit price = range low (minimum premium for short)
+    # SELL → limit price = range low (minimum premium for short).
+    # BUY never rests a limit: it waits for the level, and is skipped when price is already past it.
     ENTRY_SINGLE_LIMIT_ORDER = os.getenv("ENTRY_SINGLE_LIMIT_ORDER", "true").lower() == "true"
-    # "Buy above X" waits until premium trades through X, then allows this many points of buffer.
+    # A plain or range BUY is skipped when price is already more than this many points above its level.
     ENTRY_BREAKOUT_BUFFER_PTS = max(0.0, float(os.getenv("ENTRY_BREAKOUT_BUFFER_PTS", "2")))
     # Live channel entries older than this are skipped; exits and updates still apply. 0 disables.
     SIGNAL_LIVE_ENTRY_MAX_AGE_MIN = max(0, int(os.getenv("SIGNAL_LIVE_ENTRY_MAX_AGE_MIN", "10")))

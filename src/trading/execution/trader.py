@@ -77,6 +77,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
     SMART_SEGMENT = "FNO"
     # GrowwBot entries use NRML. ORB on the same account uses MIS — never treat MIS net as ours.
     DEFAULT_PRODUCT = "NRML"
+    _OCO_DONE_STATUSES = frozenset({"COMPLETED", "COMPLETE", "FILLED", "EXECUTED", "TRIGGERED"})
     # Shared across accounts so one 429 cools down every subsequent token fetch.
     _token_cooldown_until = 0.0
     INDEX_UNDERLYINGS = _SHARED_INDEX_UNDERLYINGS
@@ -129,6 +130,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         self._file_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending_epoch = 0
+        self._trail_warned: set[tuple[str, str]] = set()
         self._closed_entry_order_ids: set[str] = set()
         self._slice_locks_guard = threading.Lock()
         self._slice_locks: dict[str, threading.Lock] = {}
@@ -5973,8 +5975,13 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
 
         stage_advanced = new_stage != prev_stage
         sl_changed = abs(next_true - prev_true) > 1e-6
-        if not stage_advanced and not sl_changed:
-            return None
+        locked = new_stage in ("T1_HIT", "T2_HIT")
+        if not stage_advanced:
+            if not locked and not sl_changed:
+                return None
+            # Once the broker stop is confirmed for a stage, a later manual SL wins.
+            if locked and str(rec_norm.get("trail_confirmed_stage") or "") == new_stage:
+                return None
 
         logger.info(
             f"[PROGRESS] {symbol}: stage {prev_stage} -> {new_stage}, "
@@ -6040,19 +6047,10 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     f"[LEG_EXIT] stage-advance hook failed for {symbol}: {e}"
                 )
 
-        broker_sl = float(next_true)
-
+        confirmed, moved, problem = True, False, ""
         if self.client is not None:
-            ids = self._active_leg_order_ids(next_rec)
-            prog_sl_cache: dict[str, dict] = {}
-            for oid in ids:
-                try:
-                    broker_sl = self._modify_oco_sl(symbol, oid, broker_sl, payload_cache=prog_sl_cache)
-                except Exception as e:
-                    if self._is_stale_oco_error(str(e)):
-                        logger.info(f"[PROGRESS] {symbol}: stale OCO leg skipped during SL progression (id={oid}).")
-                        continue
-                    logger.warning(f"[PROGRESS] SL sync failed for {symbol} id={oid}: {e}")
+            confirmed, moved, problem = self._raise_broker_stops(symbol, next_rec, float(next_true))
+        broker_sl = float(self._round_price_to_tick(next_true, mode="nearest") if confirmed else prev_true)
 
         self._save_active_trade(
             symbol,
@@ -6063,20 +6061,163 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             signal_targets=next_rec.get("signal_targets"),
             protection_plan_legs=next_rec.get("protection_plan_legs"),
         )
+        # Keep the old stop in the book until the broker has the new one.
         self._update_active_trade_levels(
             symbol,
             stop_loss=float(broker_sl),
-            sl_true=float(next_true),
+            sl_true=float(next_true if confirmed else prev_true),
         )
+        warn_key = (str(rec_norm.get("parent_trade_id") or symbol), new_stage)
+        if not confirmed:
+            logger.warning(f"[PROGRESS] {symbol}: {new_stage} but SL not moved to {next_true:.2f}: {problem}")
+            if warn_key in self._trail_warned:
+                return None
+            self._trail_warned.add(warn_key)
+            return (
+                f"⚠️ {symbol}: {new_stage.replace('_HIT', '')} filled, but SL is not yet at {next_true:.2f} "
+                f"({problem}). The bot keeps retrying."
+            )
+        self._trail_warned.discard(warn_key)
+        if locked:
+            saved = self._get_active_trade_record(symbol)
+            if saved:
+                saved["trail_confirmed_stage"] = new_stage
+                self._persist_active_trade_record(symbol, saved)
         logger.info(
             f"[PROGRESS] {symbol}: progression applied. broker_sl={broker_sl:.2f}, "
             f"sl_true={next_true:.2f}, stage={new_stage}"
         )
+        if not (stage_advanced or sl_changed or moved):
+            return None
         if new_stage == "T1_HIT":
             return f"🔐 SL progression for {symbol}: T1 filled, SL moved to entry ({next_true})."
         if new_stage == "T2_HIT":
             return f"🔐 SL progression for {symbol}: T2 filled, SL moved to T1 signal ({next_true})."
         return None
+
+    def _raise_broker_stops(self, symbol: str, rec: dict, desired: float) -> tuple[bool, bool, str]:
+        """
+        Raise the stop on every live OCO leg to ``desired``; never lower one.
+        Returns (all legs confirmed, any leg changed, problem text).
+        """
+        want = float(self._round_price_to_tick(desired, mode="nearest"))
+        cache: dict[str, dict] = {}
+        behind: list[str] = []
+        for oid in self._active_leg_order_ids(rec):
+            if oid == self.DRY_RUN_PLACEHOLDER_ORDER_ID:
+                continue
+            stop = float(self._oco_payload_stop_trigger_price(self._get_oco_order_payload_cached(oid, cache)))
+            if stop + 1e-6 < want:
+                behind.append(oid)
+        if not behind:
+            return True, False, ""
+        # A sell stop at or above the market would be rejected or leave the trade unprotected.
+        ltp = float(self._ltp_for_runner(symbol, rec) or 0.0)
+        if ltp <= 0:
+            return False, False, "price unavailable"
+        if want >= ltp:
+            return False, False, f"price {ltp:.2f} is at or below that level; the earlier SL stays active"
+        moved, problem = False, ""
+        for oid in behind:
+            try:
+                self._modify_oco_sl(symbol, oid, want, payload_cache=cache)
+                moved = True
+            except Exception as e:
+                problem = f"broker update failed: {e}"
+                logger.warning(f"[PROGRESS] SL sync failed for {symbol} id={oid}: {e}")
+        return not problem, moved, problem
+
+    def run_multi_target_trail_tick(self) -> list[str]:
+        """Move SL to entry after T1 fills and to T1 after T2 fills on multi-lot OCO trades."""
+        alerts: list[str] = []
+        if self.client is None or not Config.MULTI_TARGET_ENABLED:
+            return alerts
+        active = self._load_active_trades()
+        slices: dict[str, int] = {}
+        work: list[str] = []
+        for key, raw in active.items():
+            slices[broker_symbol(key)] = slices.get(broker_symbol(key), 0) + 1
+            if self._is_multi_leg_oco(self._normalize_active_trade_record(raw)):
+                work.append(key)
+        if not work:
+            return alerts
+        try:
+            positions = self._active_positions_map(product=self.DEFAULT_PRODUCT)
+        except Exception as e:
+            logger.warning(f"[PROGRESS] Trail tick skipped: positions unavailable: {e}")
+            return alerts
+        for key in work:
+            try:
+                channel_id = channel_id_of(key) if is_book_key(key) else self.current_signal_channel()
+                self.bind_signal_channel(channel_id)
+                symbol = broker_symbol(key)
+                msg = self._trail_multi_leg_trade(
+                    key, symbol, positions.get(symbol), shared=slices.get(symbol, 0) > 1
+                )
+                if msg:
+                    alerts.append(msg)
+            except Exception as e:
+                logger.warning(f"[PROGRESS] Trail tick failed for {key}: {e}")
+        return alerts
+
+    def _is_multi_leg_oco(self, rec: dict) -> bool:
+        return (
+            len(self._sorted_oco_legs(rec)) >= 2
+            and not rec.get("exit_in_progress")
+            and self._record_product(rec) == self.DEFAULT_PRODUCT
+            and str(rec.get("smart_order_id") or "") != self.DRY_RUN_PLACEHOLDER_ORDER_ID
+        )
+
+    @serialized_protection
+    def _trail_multi_leg_trade(
+        self, key: str, symbol: str, position: dict | None, *, shared: bool = False
+    ) -> str | None:
+        """Detect filled target legs on one trade, then raise the stop on the rest."""
+        raw = self._load_active_trades().get(key)
+        if raw is None or self._pf_get(key) or not position:
+            return None
+        rec = self._normalize_active_trade_record(raw)
+        if not self._is_multi_leg_oco(rec):
+            return None
+        stage = str(rec.get("sl_progress_stage") or "NONE")
+        pending = stage in ("T1_HIT", "T2_HIT") and str(rec.get("trail_confirmed_stage") or "") != stage
+        open_qty = max(0, int(self._num_or(rec.get("entry_qty"), 0)) - self._filled_leg_qty(rec))
+        broker_qty = abs(self._position_quantity(position))
+        # With one trade on the contract, an unchanged position means no new fill.
+        if not pending and not shared and broker_qty >= open_qty:
+            return None
+
+        filled_qty = 0
+        for leg in self._sorted_oco_legs(rec):
+            if str(leg.get("status") or "").upper() == "FILLED":
+                continue
+            payload = self._get_oco_order_payload(str(leg.get("smart_order_id") or ""))
+            # A smaller position alone could be a manual exit, so the leg itself must be done.
+            status = str(payload.get("status") or "").upper().strip()
+            if status not in self._OCO_DONE_STATUSES:
+                note = (str(leg.get("smart_order_id") or ""), status)
+                if broker_qty < open_qty - filled_qty and note not in self._trail_warned:
+                    self._trail_warned.add(note)
+                    logger.info(
+                        f"[PROGRESS] {symbol}: position fell to {broker_qty} but OCO {note[0]} "
+                        f"is {status or 'unknown'}; not treated as a target fill."
+                    )
+                break
+            filled_qty += int(self._num_or(leg.get("qty"), 0))
+        if filled_qty <= 0 and not pending:
+            return None
+        if filled_qty > 0:
+            remaining = open_qty - filled_qty
+            if remaining <= 0 or broker_qty < remaining:
+                return None  # fully or stop-loss closed; the reconciler journals it
+            if not shared and broker_qty > remaining:
+                return None  # position not updated yet; check again on the next tick
+            ltp = float(self._ltp_for_runner(symbol, rec, position) or 0.0)
+            if ltp <= float(self._num_or(rec.get("sl_true"), rec.get("stop_loss"))):
+                return None  # unknown price, or the stop is being hit rather than a target
+            rec["remaining_qty"] = remaining
+            self._persist_active_trade_record(symbol, rec)
+        return self._sync_multi_target_progress_for_symbol(symbol, rec, position)
 
     @staticmethod
     def _channel_target_hit_index(text: str) -> int:
@@ -6215,6 +6356,11 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         prev_true = float(self._num_or(current.get("sl_true"), current.get("stop_loss")))
         if next_true <= 0:
             return None
+        if (
+            len(self._sorted_oco_legs(current)) >= 2
+            and stage_rank.get(want_stage, 0) <= stage_rank.get(prev_stage, 0)
+        ):
+            return None  # leftover of a multi-lot trade; its own trail moves this stop
         sl_changed = next_true > prev_true + 1e-6
         stage_changed = want_stage != prev_stage
         if not sl_changed and not stage_changed:
@@ -9873,11 +10019,11 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 logger.info(f"[STAGE 4] SKIP BUY {found_symbol}: LTP {ltp} at/below SL {stop}.")
                 return f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} is at/below SL={stop:.2f}."
 
-        # "Wait for trigger" only matters below the entry price; above it the limit still applies.
-        if action == "BUY" and trade_data.get("late_trigger") and not self._is_breakout_entry(trade_data):
-            if float(ltp) < float(self._range_low(trade_data) or 0):
+        # Channel rule: never buy below the given level. Wait for price to rise to it.
+        if action == "BUY" and not trade_data.get("spread_leg"):
+            if not self._is_breakout_entry(trade_data) and float(ltp) < float(self._range_low(trade_data) or 0):
                 self._mark_trigger_entry(trade_data)
-                logger.info(f"[STAGE 4] {found_symbol}: separate trigger message; waiting for {low}.")
+                logger.info(f"[STAGE 4] {found_symbol}: LTP {ltp} is below the buy level; waiting for {low}.")
             trade_data.pop("late_trigger", None)
 
         if action == "BUY" and self._is_breakout_entry(trade_data):
@@ -9923,10 +10069,20 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     trade_data, exchange, found_symbol, segment, ltp=float(ltp)
                 )
 
-        if self._buy_ltp_above_range_max(trade_data, ltp):
-            high = self._range_high(trade_data)
-            logger.info(
-                f"[STAGE 4] LTP {ltp} > range max {high} for BUY — waiting for {low}-{high}."
+        if not trade_data.get("spread_leg") and self._buy_ltp_above_range_max(trade_data, ltp):
+            # Channel rule: never buy a call that ran up and is coming back down,
+            # so do not rest a limit below the market.
+            high = float(self._range_high(trade_data) or 0)
+            cap = high + max(0.0, float(getattr(Config, "ENTRY_BREAKOUT_BUFFER_PTS", 2.0) or 0.0))
+            if high > 0 and float(ltp) <= cap:
+                logger.info(f"[STAGE 4] LTP {ltp} is within the entry buffer ({high}-{cap}) — placing order.")
+                return self._finalize_option_order(
+                    trade_data, exchange, found_symbol, segment, ltp=float(ltp)
+                )
+            logger.info(f"[STAGE 4] SKIP BUY {found_symbol}: LTP {ltp} is above {cap}; not waiting for a pullback.")
+            return (
+                f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} is already above the buy level "
+                f"{high:.2f} (max {cap:.2f}). Not waiting for a pullback."
             )
 
         if self._sell_ltp_below_range_min(trade_data, ltp):
@@ -9951,32 +10107,6 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
 
         if not self._ltp_in_range(trade_data, ltp):
             logger.info(f"[STAGE 4] LTP {ltp} outside range {low}-{high} — checking queue/limit config.")
-            limit_px = float(self._limit_price_for_single_entry(trade_data) or 0)
-            wait_blob = " ".join(
-                str(trade_data.get(key) or "")
-                for key in ("raw_child_text", "raw_parent_text", "source_text")
-            )
-            if (
-                action == "BUY"
-                and float(ltp or 0) > 0
-                and limit_px > float(ltp)
-                and (
-                    self._is_breakout_entry(trade_data)
-                    or re.search(r"\bWAIT(?:ING)?\s+FOR\s+(?:THE\s+)?TRIGGER\b", wait_blob, re.IGNORECASE)
-                )
-            ):
-                trade_data["entry_style"] = "BREAKOUT"
-                logger.info(
-                    f"[STAGE 4] BUY {found_symbol}: limit {limit_px} is above LTP {ltp}; "
-                    "queueing trigger instead of a marketable limit."
-                )
-                if Config.ENTRY_QUEUE_ENABLED:
-                    return self._queue_single(
-                        trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
-                    )
-                return (
-                    f"⏳ SKIP: BUY {found_symbol} @ {ltp} is below trigger {limit_px}."
-                )
             if (
                 Config.ENTRY_SINGLE_LIMIT_ORDER
                 and not trade_data.get("spread_leg")
@@ -9985,31 +10115,6 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 return self._place_limit_and_queue(
                     trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
                 )
-            if (
-                action == "BUY"
-                and float(ltp or 0) > 0
-                and float(self._limit_price_for_single_entry(trade_data) or 0) > float(ltp)
-                and (
-                    self._is_breakout_entry(trade_data)
-                    or re.search(
-                        r"\bWAIT(?:ING)?\s+FOR\s+(?:THE\s+)?TRIGGER\b",
-                        " ".join(
-                            str(trade_data.get(key) or "")
-                            for key in ("raw_child_text", "raw_parent_text", "source_text")
-                        ),
-                        re.IGNORECASE,
-                    )
-                )
-            ):
-                trade_data["entry_style"] = "BREAKOUT"
-                logger.info(
-                    f"[STAGE 4] BUY {found_symbol}: limit {self._limit_price_for_single_entry(trade_data)} "
-                    f"is above LTP {ltp}; queueing trigger instead of a marketable limit."
-                )
-                if Config.ENTRY_QUEUE_ENABLED:
-                    return self._queue_single(
-                        trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
-                    )
             if Config.ENTRY_QUEUE_ENABLED:
                 return self._queue_single(
                     trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)

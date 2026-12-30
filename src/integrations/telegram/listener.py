@@ -556,20 +556,29 @@ class BotListener:
 
     async def _single_lot_trail_watcher(self):
         # Stay alive when trail starts OFF so TRAIL ON can take effect without a restart.
-        logger.info("Single-lot trail watcher started.")
+        logger.info("SL trail watcher started.")
         while not self._stop.is_set():
             try:
                 interval = max(3, int(Config.SINGLE_LOT_TRAIL_POLL_SEC))
                 await asyncio.sleep(interval)
-                if not Config.SINGLE_LOT_TRAIL_ENABLED or not Config.MULTI_TARGET_ENABLED:
-                    continue
                 if not self._is_broker_window_open_ist():
                     continue
+                await self._run_multi_target_trail_now()
                 await self._run_single_lot_trail_now()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.error(f"Single-lot trail watcher error: {e}")
+
+    async def _run_multi_target_trail_now(self):
+        """Multi-lot trades trail even when the 1-lot trail is switched off."""
+        for account_id, rt in self.multi_account.runtimes().items():
+            alerts = await asyncio.to_thread(rt.trader.run_multi_target_trail_tick)
+            for alert in alerts or []:
+                try:
+                    await self.notifier.send(f"Multi-lot trail [{account_id}]\n\n{alert}")
+                except Exception as notify_err:
+                    logger.error(f"Multi-lot trail notify error: {notify_err}")
 
     async def _run_single_lot_trail_now(self):
         if not Config.SINGLE_LOT_TRAIL_ENABLED or not Config.MULTI_TARGET_ENABLED:

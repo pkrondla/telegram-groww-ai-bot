@@ -112,6 +112,15 @@ class SymbolManager:
             key = self._normalise_key(clean)
             if not key:
                 continue
+            display_raw = clean.lstrip("#")
+            # Short title-case tokens such as Hindi "Abb" must not resolve to ABB
+            # unless the message is clearly naming a contract.
+            if (
+                len(display_raw) <= 3
+                and display_raw != display_raw.upper()
+                and not re.search(r"\b(?:CE|PE|FUT|BUY|SELL)\b", text, re.IGNORECASE)
+            ):
+                continue
             # Check alias map first, then direct symbol list
             if key in self._aliases:
                 groww_sym = self._aliases[key]

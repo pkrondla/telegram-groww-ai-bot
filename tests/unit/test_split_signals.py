@@ -258,12 +258,15 @@ def test_separate_stop_and_target_messages_after_fill(setup):
         await setup.listener._handle_message(event("Tgt 120/140/160", 3))
 
     asyncio.run(run())
-    for trader in setup.traders.values():
+    for account, trader in setup.traders.items():
         rec = trader._load_active_trades()[f"-100111|{SYMBOL}"]
         assert rec["sl_true"] == 80
         assert rec["target"] == 120
-        assert trader.client.live("SL")
-        assert trader.client.live("LIMIT")
+        if account == "praveen-groww":
+            assert trader.client.smart
+        else:
+            assert trader.client.live("SL")
+            assert trader.client.live("LIMIT")
 
 
 @pytest.mark.parametrize(

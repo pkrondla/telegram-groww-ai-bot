@@ -354,6 +354,7 @@ class BotListener:
         self._seen_message_ids: set[tuple[int, int]] = set()
         self._recent_signal_texts: dict[tuple[int, str], float] = {}
         self._channel_titles: dict[int, str] = {}
+        self._last_named_contract: dict[int, tuple[str, float]] = {}
 
     @staticmethod
     def _parse_hhmm_ist(raw: str) -> tuple[int, int] | None:
@@ -2187,6 +2188,27 @@ class BotListener:
             is_reply = True
             parent_text = await self._collect_reply_chain_parent_text(event)
             turn.ancestors = [str(parent_text or "")]
+
+        named_contract = bool(Assistant._has_option_hint(child_text))
+        last_contracts = getattr(self, "_last_named_contract", None)
+        if last_contracts is None:
+            last_contracts = {}
+            self._last_named_contract = last_contracts
+        if named_contract:
+            last_contracts[chat_id] = (child_text, time.monotonic())
+        elif not is_reply:
+            last = last_contracts.get(chat_id)
+            follow_up = (
+                Assistant._is_addon_buy_instruction(child_text)
+                or Assistant._is_reentry_instruction(child_text)
+                or bool(re.search(r"\b(?:BUY|ENTRY|NEAR)\b", child_text, re.IGNORECASE))
+            )
+            if last and follow_up and (time.monotonic() - last[1]) <= 30 * 60:
+                parent_text = last[0]
+                is_reply = True
+                logger.info(
+                    f"[STAGE 1] Bound follow-up to last named contract on channel {chat_id}."
+                )
 
         raw_text = f"[CONTEXT: {parent_text}] {child_text}" if is_reply else child_text
         advisory_mode, advisory_reason, advisory_scope = self._detect_size_override_advisory(child_text)

@@ -27,6 +27,7 @@ EXIT_INTENT_SECONDS = 60
 MAX_TARGET_ATTEMPTS = 2
 REJECTED = {"REJECTED", "FAILED", "REJECT"}
 _MARGIN_REMARK = re.compile(r"margin|insufficient|shortfall|funds|balance", re.I)
+_RMS_REJECT_RE = re.compile(r"\brms\b|margin\s*exceed|margin|insufficient|shortfall", re.I)
 _GUARD = threading.RLock()
 _SENSITIVE = re.compile(
     r"authorization|token|secret|api[_-]?key|password|totp|cookie|credential", re.I
@@ -219,6 +220,11 @@ class ProtectionFallbackMixin:
         initial_plan: list[dict] | None = None,
         created_legs: list[dict] | None = None,
     ) -> str:
+        self._alert_rms_reject(
+            symbol=symbol,
+            order_kind="OCO",
+            remark=str(error),
+        )
         self._pf_trip_account()
         return self._pf_start(
             symbol,
@@ -250,6 +256,45 @@ class ProtectionFallbackMixin:
 
     def _pf_all(self) -> dict[str, dict]:
         return _db().list_protection_states(self.account_id, "trade:")
+
+    def _pf_rebuild_fallback_plan(self, key: str, rec: dict, state: dict) -> None:
+        """Replace a full-qty single pair with a lot-split plan once targets are known."""
+        rec = self._normalize_active_trade_record(rec or {})
+        targets = self._record_signal_targets(rec)
+        if len(targets) < 2:
+            return
+        pairs = [p for p in (state.get("pairs") or []) if _remaining(p) > 0]
+        if any(_i(p.get("filled")) > 0 or _i((p.get("sl") or {}).get("filled")) > 0 for p in pairs):
+            return
+        qty = sum(_remaining(p) for p in pairs) or self._owned_remaining_qty(rec)
+        lot_size = max(1, int(self._num_or(rec.get("lot_size"), 0)))
+        plan = self._build_oco_legs_plan(total_qty=qty, lot_size=lot_size, signal_targets=targets)
+        if len(plan) <= 1 or len(pairs) == len(plan):
+            same = len(pairs) == len(plan) and all(
+                _i(pairs[i].get("qty")) == _i(plan[i].get("qty"))
+                and abs(_f(pairs[i].get("target_signal")) - _f(plan[i].get("target_signal"))) < 0.01
+                for i in range(len(plan))
+            )
+            if same or len(plan) <= 1:
+                return
+        if not self._pf_cancel_all(state):
+            return
+        sl = _f(rec.get("sl_true")) or _f(rec.get("stop_loss"))
+        state["pairs"] = [
+            self._pf_make_pair(
+                _i(leg.get("qty")),
+                _i(leg.get("target_index"), 1) or 1,
+                _f(leg.get("target_signal")),
+                sl,
+            )
+            for leg in plan
+            if _i(leg.get("qty")) > 0
+        ]
+        state["initialized"] = True
+        rec["signal_targets"] = list(targets)
+        rec["target"] = float(targets[0])
+        self._upsert_slice(key, rec)
+        self._pf_save(state)
 
     def _pf_find(self, symbol: str) -> dict | None:
         trades = self._load_active_trades()
@@ -382,6 +427,32 @@ class ProtectionFallbackMixin:
     def _create_smart_order_logged(self, *, _source: str, **kwargs):
         return self._pf_api(
             "create_smart_order", "POST /v1/order-advance/create", _source, **kwargs
+        )
+
+    def _alert_rms_reject(
+        self,
+        *,
+        symbol: str,
+        order_kind: str,
+        qty: int = 0,
+        remark: str = "",
+        order_id: str = "",
+        state: dict | None = None,
+    ) -> None:
+        """Queue a Telegram alert for an RMS / margin reject on this account."""
+        text = str(remark or "")
+        if not text or not _RMS_REJECT_RE.search(text):
+            return
+        key = f"rms:{order_id or ''}:{order_kind}:{symbol}:{text[:80]}"
+        seen = self.__dict__.setdefault("_rms_alerted", set())
+        if key in seen:
+            return
+        seen.add(key)
+        qty_bit = f" qty={int(qty)}" if int(qty or 0) > 0 else ""
+        oid_bit = f" order={order_id}" if order_id else ""
+        self._pf_alert(
+            state or {},
+            f"🚨 RMS reject on {order_kind} {broker_symbol(symbol)}{qty_bit}{oid_bit}: {text}",
         )
 
     def _pf_alert(self, state: dict, message: str) -> None:
@@ -1073,15 +1144,39 @@ class ProtectionFallbackMixin:
                         self._pf_apply_order(order, dict(response, order_status=initial_status))
                 if order["status"] in REJECTED:
                     note_error(order.get("remark") or response.get("remark") or order["status"])
+                    self._alert_rms_reject(
+                        symbol=state["symbol"],
+                        order_kind="SL" if side == "sl" else "TARGET",
+                        qty=int(qty),
+                        remark=order.get("remark") or "",
+                        order_id=str(order.get("id") or ""),
+                        state=state,
+                    )
             elif isinstance(response, dict) and _status(response) in ("REJECTED", "FAILED", "REJECT"):
                 order["status"] = "REJECTED"
                 note_error(response.get("remark") or _status(response))
+                self._alert_rms_reject(
+                    symbol=state["symbol"],
+                    order_kind="SL" if side == "sl" else "TARGET",
+                    qty=int(qty),
+                    remark=order.get("remark") or "",
+                    order_id=str(order.get("id") or ""),
+                    state=state,
+                )
             else:
                 order["status"] = "UNKNOWN"
                 note_error("Groww returned no order ID")
                 self._pf_resolve(state, order)
         except Exception as exc:
             note_error(exc)
+            self._alert_rms_reject(
+                symbol=state["symbol"],
+                order_kind="SL" if side == "sl" else "TARGET",
+                qty=int(qty),
+                remark=str(exc),
+                order_id=str(order.get("id") or ""),
+                state=state,
+            )
             order["status"] = "UNKNOWN"
             found = self._pf_resolve(state, order)
             if not found and not _terminal(order):
@@ -1167,6 +1262,14 @@ class ProtectionFallbackMixin:
             if _terminal(order):
                 self._pf_save(state)
                 return True
+            self._alert_rms_reject(
+                symbol=state["symbol"],
+                order_kind=f"MODIFY {side.upper()}",
+                qty=_i(order.get("qty")),
+                remark=str(exc),
+                order_id=str(order.get("id") or ""),
+                state=state,
+            )
             self._pf_event_alert(
                 state,
                 f"modify:{order.get('id')}",
@@ -1349,10 +1452,19 @@ class ProtectionFallbackMixin:
                     was_open = not _terminal(order)
                     self._pf_refresh(state, order)
                     if was_open and str(order.get("status")) in REJECTED:
+                        remark = order.get("remark") or order.get("status")
                         logger.warning(
                             "[PROTECTION] [%s] %s %s order=%s price=%s rejected later: %s",
                             self.account_id, state["symbol"], side, order.get("id"),
-                            order.get("price"), order.get("remark") or order.get("status"),
+                            order.get("price"), remark,
+                        )
+                        self._alert_rms_reject(
+                            symbol=state["symbol"],
+                            order_kind="SL" if side == "sl" else "TARGET",
+                            qty=_i(order.get("qty")),
+                            remark=str(remark or ""),
+                            order_id=str(order.get("id") or ""),
+                            state=state,
                         )
                 except Exception as exc:
                     errors.append(exc)
@@ -1679,7 +1791,15 @@ class ProtectionFallbackMixin:
             # Groww margins a second sell on the same quantity as a fresh short.
             self._pf_monitor_targets_on = self._today_ist_iso()
             scope = " Targets on this account will be monitored by the bot for the rest of today."
-            event = "target-margin"
+            event = "target-margin:" + str(order.get("id") or pair["id"])
+            self._alert_rms_reject(
+                symbol=state["symbol"],
+                order_kind="TARGET",
+                qty=_i(pair.get("qty")),
+                remark=reason,
+                order_id=str(order.get("id") or ""),
+                state=state,
+            )
         else:
             event = "target:" + pair["id"]
         events = state.setdefault("events", {})

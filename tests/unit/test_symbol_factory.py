@@ -277,7 +277,9 @@ class TestDigitTicker360One(unittest.TestCase):
             "expiry_year": "2026",
             "entry_range": [19.5, 20.5],
         }
-        with patch.object(Assistant, "_expiry_is_stale", return_value=False):
+        with patch.object(Assistant, "_expiry_is_stale", return_value=False), patch.object(
+            Assistant, "_index_monthly_expiry_is_stale", return_value=False
+        ):
             out = Assistant()._apply_symbol_factory(data)
         self.assertEqual(out["trading_symbol"], "360ONE26AUG1180CE")
         self.assertEqual(out["stock"], "360ONE26AUG1180CE")

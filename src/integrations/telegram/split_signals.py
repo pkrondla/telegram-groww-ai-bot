@@ -120,7 +120,7 @@ def parse_protection_levels(text: str) -> Levels | None:
         return None
     if any(not math.isfinite(v) for v in [sl, *targets]):
         return None
-    return Levels(stop_loss=sl, targets=targets[:3])
+    return Levels(stop_loss=sl, targets=targets[:4])
 
 
 def looks_like_buy_candidate(text: str) -> bool:

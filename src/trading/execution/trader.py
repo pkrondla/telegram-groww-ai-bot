@@ -33,7 +33,9 @@ from src.trading.execution.groww_egress import (
 # Shared across accounts so two Groww clients do not double-hit LTP for the same contract.
 _LTP_CACHE: dict[tuple[str, str, str], tuple[float, float]] = {}
 _LTP_CACHE_TTL_SEC = 3.0
+_LTP_STALE_SEC = 30.0
 _LTP_CACHE_LOCK = threading.Lock()
+_LTP_RATE_LIMIT_RE = re.compile(r"rate limit|too many requests|429", re.I)
 
 from src.trading.execution.protection_fallback import (
     OcoFallbackRequired,
@@ -1249,7 +1251,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             if t_single > 0:
                 signal_targets = [float(t_single)]
         norm_targets: list[float] = []
-        for t in signal_targets[:3]:
+        for t in signal_targets[:4]:
             try:
                 tv = float(t)
             except Exception:
@@ -3646,11 +3648,15 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 and int(abs(self._num_or(inferred.get("exit_qty"), 0))) > 0
             )
             fallback_exit = float(inferred.get("exit_price")) if has_fill else 0.0
-            fallback_qty = (
-                int(abs(self._num_or(inferred.get("exit_qty"), 0)))
-                if has_fill
-                else int(owned or self._num_or(nrec.get("entry_qty"), 0))
-            )
+            remaining = int(owned or self._owned_remaining_qty(nrec) or 0)
+            inferred_qty = int(abs(self._num_or(inferred.get("exit_qty"), 0))) if has_fill else 0
+            # Day sell qty includes earlier T1/T2 fills. Journal only the qty still owned.
+            if has_fill and remaining > 0:
+                fallback_qty = min(inferred_qty, remaining) if inferred_qty > 0 else remaining
+            elif has_fill:
+                fallback_qty = inferred_qty
+            else:
+                fallback_qty = int(remaining or self._num_or(nrec.get("entry_qty"), 0))
             close_reason = (
                 "RECONCILE_OCO_FILL"
                 if inferred.get("source") == "oco_legs"
@@ -3681,6 +3687,51 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             )
         except Exception as e:
             logger.warning(f"[RECONCILE] Pending cancel after flat failed for {symbol}: {e}")
+
+    def _close_fill_evidence(self, symbol: str, rec: dict) -> bool:
+        rec = self._normalize_active_trade_record(rec or {})
+        for leg in self._sorted_oco_legs(rec):
+            if str(leg.get("status") or "").upper() == "FILLED":
+                return True
+            oid = str(leg.get("smart_order_id") or "")
+            if not oid or oid == self.DRY_RUN_PLACEHOLDER_ORDER_ID:
+                continue
+            try:
+                payload = self._get_oco_order_payload(oid)
+            except Exception:
+                payload = {}
+            if str((payload or {}).get("status") or "").upper() in self._OCO_DONE_STATUSES:
+                return True
+        inferred = {}
+        try:
+            inferred = self._reconcile_exit_fill_from_positions(
+                symbol=broker_symbol(symbol),
+                active_rec=rec,
+            ) or {}
+        except Exception:
+            inferred = {}
+        return float(self._num_or(inferred.get("exit_price"), 0.0)) > 0 and int(
+            abs(self._num_or(inferred.get("exit_qty"), 0))
+        ) > 0
+
+    def _journal_closed_active_trade(self, key: str, rec: dict, position: dict | None) -> str | None:
+        """Journal a fully closed runner immediately instead of waiting for reconcile."""
+        nrec = self._normalize_active_trade_record(rec or {})
+        if self._pf_find(key):
+            return None
+        broker_qty = abs(self._position_quantity(position)) if position else 0
+        if broker_qty > 0:
+            return None
+        if not self._close_fill_evidence(key, nrec):
+            return None
+        owned = self._owned_remaining_qty(nrec)
+        product = self._record_product(nrec)
+        stats: dict = {}
+        self._journal_reconciled_close(key, nrec, owned, broker_qty, product, stats)
+        self._delete_slice(key)
+        symbol = broker_symbol(key)
+        logger.info(f"[PROGRESS] {symbol}: runner closed; journaled remaining qty {owned}.")
+        return f"📘 {symbol}: position closed; remaining qty {owned} journaled."
 
     @serialized_protection
     def maintain_active_trades(self, *, include_rearm: bool = True) -> dict:
@@ -5015,9 +5066,9 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 # A 1-lot runner has one live OCO on the last target. Keep the
                 # original T1/T2/T3 ladder so later locks can still see T1.
                 if existing_targets:
-                    out["signal_targets"] = existing_targets[:3]
+                    out["signal_targets"] = existing_targets[:4]
                 elif inferred:
-                    out["signal_targets"] = inferred[:3]
+                    out["signal_targets"] = inferred[:4]
             # Durable logical-leg protection plan (backward-compatible migration from oco_legs).
             raw_plan_legs = out.get("protection_plan_legs")
             norm_plan_legs: list[dict] = []
@@ -5131,7 +5182,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     if tv > 0:
                         norm_targets.append(tv)
             if norm_targets:
-                out["signal_targets"] = norm_targets[:3]
+                out["signal_targets"] = norm_targets[:4]
             elif float(out.get("target") or 0) > 0:
                 out["signal_targets"] = [float(out.get("target") or 0)]
             stage = str(out.get("sl_progress_stage") or "").upper().strip()
@@ -5363,7 +5414,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     continue
                 if tv > 0:
                     norm_targets.append(tv)
-            current["signal_targets"] = norm_targets[:3]
+            current["signal_targets"] = norm_targets[:4]
         if sl_progress_stage is not None:
             stage = str(sl_progress_stage or "").upper().strip()
             current["sl_progress_stage"] = stage if stage in self._SL_PROGRESS_STAGES else "NONE"
@@ -6174,9 +6225,20 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
     ) -> str | None:
         """Detect filled target legs on one trade, then raise the stop on the rest."""
         raw = self._load_active_trades().get(key)
-        if raw is None or self._pf_get(key) or not position:
+        if raw is None or self._pf_get(key):
             return None
         rec = self._normalize_active_trade_record(raw)
+        if not position:
+            try:
+                position, confirmed_qty = self._get_open_position_for_symbol(
+                    symbol, product=self._record_product(rec)
+                )
+            except Exception:
+                return None
+            if confirmed_qty <= 0:
+                return self._journal_closed_active_trade(key, rec, position)
+        elif abs(self._position_quantity(position)) <= 0:
+            return self._journal_closed_active_trade(key, rec, position)
         if not self._is_multi_leg_oco(rec):
             return None
         stage = str(rec.get("sl_progress_stage") or "NONE")
@@ -6208,8 +6270,10 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             return None
         if filled_qty > 0:
             remaining = open_qty - filled_qty
-            if remaining <= 0 or broker_qty < remaining:
-                return None  # fully or stop-loss closed; the reconciler journals it
+            if remaining <= 0 or broker_qty <= 0:
+                return self._journal_closed_active_trade(key, rec, position)
+            if broker_qty < remaining:
+                return None  # partial broker qty; the reconciler aligns the book
             if not shared and broker_qty > remaining:
                 return None  # position not updated yet; check again on the next tick
             ltp = float(self._ltp_for_runner(symbol, rec, position) or 0.0)
@@ -6260,7 +6324,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 single = 0.0
             if single > 0:
                 out = [single]
-        return out[:3]
+        return out[:4]
 
     def _is_single_lot_runner(self, rec: dict) -> bool:
         if not Config.MULTI_TARGET_ENABLED or not Config.SINGLE_LOT_TRAIL_ENABLED:
@@ -6321,6 +6385,15 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         current = self._normalize_active_trade_record(current)
         if not self._is_single_lot_runner(current):
             return None
+        pos = position
+        if pos is None and self.client is not None:
+            pos, broker_qty = self._get_open_position_for_symbol(
+                resolved, product=self._record_product(current)
+            )
+            if broker_qty <= 0:
+                return self._journal_closed_active_trade(resolved, current, pos)
+        elif pos is not None and abs(self._position_quantity(pos)) <= 0:
+            return self._journal_closed_active_trade(resolved, current, pos)
 
         targets = self._record_signal_targets(current)
         observed = float(ltp) if ltp is not None else 0.0
@@ -6430,7 +6503,15 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 rec = self._normalize_active_trade_record(raw_rec)
                 if not self._is_single_lot_runner(rec):
                     continue
-                msg = self.sync_single_lot_runner_for_symbol(symbol, rec=rec)
+                pos, broker_qty = self._get_open_position_for_symbol(
+                    symbol, product=self._record_product(rec)
+                )
+                if broker_qty <= 0:
+                    msg = self._journal_closed_active_trade(raw_key, rec, pos)
+                    if msg:
+                        alerts.append(msg)
+                    continue
+                msg = self.sync_single_lot_runner_for_symbol(symbol, rec=rec, position=pos)
                 if msg:
                     alerts.append(msg)
             except Exception as e:
@@ -6609,6 +6690,14 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
 
         try:
             self._groww_call(self.client.modify_smart_order, **modify_kw)
+        except Exception as exc:
+            self._alert_rms_reject(
+                symbol=symbol,
+                order_kind="TRAIL SL",
+                remark=str(exc),
+                order_id=str(order_id or ""),
+            )
+            raise
         finally:
             if payload_cache is not None and oid:
                 payload_cache.pop(oid, None)
@@ -6678,6 +6767,14 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
 
         try:
             self._groww_call(self.client.modify_smart_order, **modify_kw)
+        except Exception as exc:
+            self._alert_rms_reject(
+                symbol=str(symbol or ""),
+                order_kind="UPDATE TGT",
+                remark=str(exc),
+                order_id=str(order_id or ""),
+            )
+            raise
         finally:
             if payload_cache is not None and oid:
                 payload_cache.pop(oid, None)
@@ -7289,7 +7386,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     out = [single]
             except Exception:
                 out = []
-        return out[:3]
+        return out[:4]
 
     @classmethod
     def _build_oco_legs_plan(
@@ -7302,7 +7399,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         qty = int(total_qty or 0)
         if qty <= 0:
             return []
-        targets = [float(t) for t in (signal_targets or []) if float(t or 0) > 0][:3]
+        targets = [float(t) for t in (signal_targets or []) if float(t or 0) > 0][:4]
         if not targets:
             return []
         if not Config.MULTI_TARGET_ENABLED or len(targets) == 1:
@@ -7810,33 +7907,31 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         dd: int | None = None
         strike: str = ""
 
+        def _weekly_parts(month: int, day: int, strike_s: str):
+            if month < 1 or month > 12 or day < 1 or day > 31 or not str(strike_s).isdigit():
+                return None
+            try:
+                exp_date = datetime.date(2000 + int(yy_s), month, day)
+            except ValueError:
+                return None
+            return month, day, strike_s, exp_date
+
+        parsed_week = None
         # Letter codes O/N/D (Oct/Nov/Dec weeklies).
         if body and body[0] in "OND" and len(body) >= 3 and body[1:3].isdigit():
-            mm = weekly_token_to_month(body[0])
-            dd = int(body[1:3])
-            strike = body[3:]
-        elif body.startswith(("10", "11", "12")) and len(body) >= 4 and body[2:4].isdigit():
+            parsed_week = _weekly_parts(weekly_token_to_month(body[0]), int(body[1:3]), body[3:])
+        # Official NSE Jan–Sep: single digit month + DD + strike.
+        # Prefer this over legacy 10/11/12 so NIFTY2710525400PE is 5 Jan, not Oct.
+        if parsed_week is None and body and body[0] in "123456789" and len(body) >= 3 and body[1:3].isdigit():
+            parsed_week = _weekly_parts(int(body[0]), int(body[1:3]), body[3:])
+        if parsed_week is None and body.startswith(("10", "11", "12")) and len(body) >= 4 and body[2:4].isdigit():
             # Legacy numeric Oct–Dec (incorrect vs NSE, but parse for in-flight symbols).
-            mm = int(body[:2])
-            dd = int(body[2:4])
-            strike = body[4:]
-        elif body.startswith("0") and len(body) >= 4 and body[0:2].isdigit() and body[2:4].isdigit():
-            mm = int(body[0:2])
-            dd = int(body[2:4])
-            strike = body[4:]
-        elif body and body[0].isdigit() and len(body) >= 3 and body[1:3].isdigit():
-            mm = int(body[0])
-            dd = int(body[1:3])
-            strike = body[3:]
-        else:
+            parsed_week = _weekly_parts(int(body[:2]), int(body[2:4]), body[4:])
+        if parsed_week is None and body.startswith("0") and len(body) >= 4 and body[0:2].isdigit() and body[2:4].isdigit():
+            parsed_week = _weekly_parts(int(body[0:2]), int(body[2:4]), body[4:])
+        if parsed_week is None:
             return None
-
-        if mm is None or dd is None or mm < 1 or mm > 12 or dd < 1 or dd > 31 or not strike.isdigit():
-            return None
-        try:
-            exp = datetime.date(2000 + int(yy_s), mm, dd)
-        except ValueError:
-            return None
+        mm, dd, strike, exp = parsed_week
         return {
             "underlying": m.group("underlying"),
             "yy": yy_s,
@@ -8446,19 +8541,35 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 cached = _LTP_CACHE.get(cache_key)
                 if cached and cached[0] > 0 and (now - cached[1]) <= _LTP_CACHE_TTL_SEC:
                     return float(cached[0])
-            try:
-                ltp_res = self.client.get_ltp(
-                    exchange_trading_symbols=f"{quote_ex}_{trading_symbol}", segment=segment
-                )
-                v = ltp_res.get(f"{quote_ex}_{trading_symbol}", ltp_res.get("ltp", 0))
-                price = float(v) if v else 0.0
-                if price > 0:
-                    with _LTP_CACHE_LOCK:
-                        _LTP_CACHE[cache_key] = (price, time.time())
-                    return price
-            except Exception as e:
-                last_error = e
-                logger.warning(f"get_ltp failed for {quote_ex}_{trading_symbol} ({segment}): {e}")
+            rate_limited = False
+            for attempt in range(2):
+                try:
+                    ltp_res = self.client.get_ltp(
+                        exchange_trading_symbols=f"{quote_ex}_{trading_symbol}", segment=segment
+                    )
+                    v = ltp_res.get(f"{quote_ex}_{trading_symbol}", ltp_res.get("ltp", 0))
+                    price = float(v) if v else 0.0
+                    if price > 0:
+                        with _LTP_CACHE_LOCK:
+                            _LTP_CACHE[cache_key] = (price, time.time())
+                        return price
+                    break
+                except Exception as e:
+                    last_error = e
+                    rate_limited = bool(_LTP_RATE_LIMIT_RE.search(str(e)))
+                    logger.warning(f"get_ltp failed for {quote_ex}_{trading_symbol} ({segment}): {e}")
+                    if rate_limited and attempt == 0:
+                        time.sleep(0.4)
+                        continue
+                    break
+            if rate_limited:
+                with _LTP_CACHE_LOCK:
+                    cached = _LTP_CACHE.get(cache_key)
+                    if cached and cached[0] > 0 and (time.time() - cached[1]) <= _LTP_STALE_SEC:
+                        logger.info(
+                            f"get_ltp using shared cached quote for {quote_ex}_{trading_symbol} after rate limit."
+                        )
+                        return float(cached[0])
         if last_error is None:
             logger.warning(f"get_ltp returned 0 for {trading_symbol} ({segment})")
         return 0.0
@@ -8993,19 +9104,39 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     f"[STAGE 4] Refusing second MARKET buy for {symbol}: channel {channel_id} already open."
                 )
                 return self._retry_protection_for_symbol(symbol, trade_data)
-        entry_response = self.client.place_order(
-            validity="DAY",
-            exchange=exchange,
-            order_type="MARKET",
-            product=product_type,
-            quantity=quantity,
-            segment=segment,
-            trading_symbol=broker_symbol(symbol),
-            transaction_type=action,
-            price=0.0,
-        )
+        try:
+            entry_response = self.client.place_order(
+                validity="DAY",
+                exchange=exchange,
+                order_type="MARKET",
+                product=product_type,
+                quantity=quantity,
+                segment=segment,
+                trading_symbol=broker_symbol(symbol),
+                transaction_type=action,
+                price=0.0,
+            )
+        except Exception as entry_exc:
+            self._alert_rms_reject(
+                symbol=symbol,
+                order_kind=f"{action} MARKET",
+                qty=int(quantity),
+                remark=str(entry_exc),
+            )
+            raise
         order_id = entry_response.get("groww_order_id")
         if not order_id:
+            remark = str(
+                (entry_response or {}).get("remark")
+                or (entry_response or {}).get("message")
+                or entry_response
+            )
+            self._alert_rms_reject(
+                symbol=symbol,
+                order_kind=f"{action} MARKET",
+                qty=int(quantity),
+                remark=remark,
+            )
             logger.error(
                 f"[STAGE 4] MARKET order rejected for {symbol}: no groww_order_id. "
                 f"Broker response: {entry_response}"
@@ -9216,6 +9347,14 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 )
                 raise RuntimeError("no groww_order_id")
         except Exception as e:
+            self._alert_rms_reject(
+                symbol=trading_symbol,
+                order_kind=f"{action} LIMIT",
+                qty=int(qty),
+                remark=str(e) if not entry_response else str(
+                    (entry_response or {}).get("remark") or e
+                ),
+            )
             logger.error(
                 f"LIMIT order failed for {trading_symbol}: {e}. "
                 f"Response snapshot: {entry_response}"
@@ -10546,17 +10685,26 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                         f"(owned={owned_before}, broker_{product}={broker_qty}, "
                         f"exchange={ex}, segment={seg}, product={product})."
                     )
-                    exit_resp = self.client.place_order(
-                        validity="DAY",
-                        exchange=ex,
-                        order_type="MARKET",
-                        product=product,
-                        quantity=int(flat_qty),
-                        segment=seg,
-                        trading_symbol=broker_symbol(symbol),
-                        transaction_type=tx,
-                        price=0.0,
-                    )
+                    try:
+                        exit_resp = self.client.place_order(
+                            validity="DAY",
+                            exchange=ex,
+                            order_type="MARKET",
+                            product=product,
+                            quantity=int(flat_qty),
+                            segment=seg,
+                            trading_symbol=broker_symbol(symbol),
+                            transaction_type=tx,
+                            price=0.0,
+                        )
+                    except Exception as exit_exc:
+                        self._alert_rms_reject(
+                            symbol=symbol,
+                            order_kind=f"EXIT {tx}",
+                            qty=int(flat_qty),
+                            remark=str(exit_exc),
+                        )
+                        raise
 
                     # 3) Success = this bot's owned remaining is 0, not broker symbol flat.
                     exit_order_id = str((exit_resp or {}).get("groww_order_id") or "")

@@ -38,7 +38,7 @@ def publish_levels(split_id: str, stop_loss: float, targets: list[float]) -> Non
             current["stop_loss"] = float(stop_loss)
             changed = True
         if targets and not current["targets"]:
-            current["targets"] = [float(t) for t in targets[:3]]
+            current["targets"] = [float(t) for t in targets[:4]]
             changed = True
         if changed:
             current["version"] += 1
@@ -201,6 +201,32 @@ class SplitProtectionMixin:
 
                 try:
                     fallback = self._pf_find(key)
+                    if fallback and sl > 0 and targets and self.protection_mode() != "REGULAR":
+                        if self._pf_cancel_all(fallback):
+                            self._pf_delete(fallback["key"])
+                            rec["protection_armed_date"] = ""
+                            rec["smart_order_id"] = ""
+                            rec["oco_legs"] = []
+                            self._upsert_slice(key, rec)
+                            pos, qty = self._get_open_position_for_symbol(
+                                symbol, product=self._record_product(rec)
+                            )
+                            ok, alert = self._rearm_oco_for_open_position(
+                                key, rec, pos or {}, force=True
+                            )
+                            fallback = self._pf_find(key)
+                            if fallback:
+                                status = self._pf_summary(fallback)
+                                messages.append(
+                                    f"{'🛡️' if self._pf_is_protected(fallback) else '⚠️'} {prefix}\n{status}"
+                                )
+                            elif ok:
+                                messages.append(f"🛡️ Protection created. {prefix}")
+                            else:
+                                messages.append(
+                                    f"⚠️ {prefix} Position is not protected. {alert or ''}".strip()
+                                )
+                            continue
                     if fallback:
                         results = []
                         if before_sl <= 0 and sl > 0:
@@ -225,8 +251,16 @@ class SplitProtectionMixin:
                             )
                             fallback = self._pf_find(key)
                             if fallback:
+                                self._pf_rebuild_fallback_plan(key, rec, fallback)
+                                fallback = self._pf_find(key)
+                            if fallback:
                                 self._pf_sync(fallback, force=True)
-                        messages.append(f"{prefix}\n" + "\n".join(results))
+                        elif targets and fallback:
+                            self._pf_rebuild_fallback_plan(key, rec, fallback)
+                            fallback = self._pf_find(key)
+                            if fallback:
+                                self._pf_sync(fallback, force=True)
+                        messages.append(f"{prefix}\n" + "\n".join(r for r in results if r))
                         continue
 
                     if sl <= 0:

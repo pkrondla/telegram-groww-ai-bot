@@ -114,6 +114,11 @@ class Assistant:
         "UPDATE SL",
         "REVISED SL",
     )
+    _SL_PRICE_SHIFT_RE = re.compile(
+        r"\b(?:SL|TSL|STOP\s*LOSS|STOPLOSS)\s+(\d+(?:\.\d+)?)\s+SHIFT",
+        re.IGNORECASE,
+    )
+    MAX_SIGNAL_TARGETS = 4
     _REENTRY_PHRASES = (
         "NEW ENTRY",
         "TAKE NEW ENTRY",
@@ -506,6 +511,10 @@ class Assistant:
                 if self._normalize_for_match(phrase) in n:
                     sl = self._extract_trail_sl_price(chunk)
                     return ("TRAIL_SL", sl)
+            # "Sl 45 shift krna" — the price sits between SL and SHIFT.
+            if self._has_sl_price_shift(chunk):
+                sl = self._extract_trail_sl_price(chunk)
+                return ("TRAIL_SL", sl)
             # "TSL 40 …" / "TSL TO 40 …" / "TSL AT COST 35" (avoids bare "TSL").
             if self._has_tsl_price_shorthand(chunk):
                 sl = self._extract_trail_sl_price(chunk)
@@ -535,6 +544,8 @@ class Assistant:
         for phrase in cls._TRAIL_PHRASES:
             if cls._normalize_for_match(phrase) in n:
                 return True
+        if cls._has_sl_price_shift(tail):
+            return True
         if cls._has_tsl_price_shorthand(tail):
             return True
         for phrase in cls._RESTORE_SL_PHRASES:
@@ -633,10 +644,21 @@ class Assistant:
         return bool(cls._TSL_SHORTHAND_RE.search(raw))
 
     @classmethod
+    def _has_sl_price_shift(cls, text: str) -> bool:
+        """True for 'SL 45 shift' / 'TSL 160 SHIFT', where the price precedes SHIFT."""
+        return bool(cls._SL_PRICE_SHIFT_RE.search(str(text or "")))
+
+    @classmethod
     def _extract_trail_sl_price(cls, text: str) -> float | None:
         # "TSL TO 55", "TSL AT COST 35", "NEW TSL 40", "SL TO 55", "STOP LOSS: 55",
-        # "SL SHIFT 160", "SL SHIFTED TO 180".
+        # "SL SHIFT 160", "SL SHIFTED TO 180", "Sl 45 shift krna".
         raw = text or ""
+        m_price_shift = cls._SL_PRICE_SHIFT_RE.search(raw)
+        if m_price_shift:
+            try:
+                return float(m_price_shift.group(1))
+            except ValueError:
+                return None
         m_shift = re.search(
             r"\b(?:SL|TSL|STOP\s*LOSS|STOPLOSS)\s+"
             r"(?:SHIFT(?:ED)?|MOVED|CHANGE[D]?)"
@@ -714,6 +736,42 @@ class Assistant:
         if not n:
             return False
         return any(phrase in n for phrase in cls._REENTRY_PHRASES)
+
+    @classmethod
+    def _is_addon_buy_instruction(cls, text: str) -> bool:
+        """True for add-on entries such as '450 near also buy with same sl and target'."""
+        n = cls._normalize_for_match(text)
+        if not n:
+            return False
+        if re.search(r"\b(?:DON\s?T|DO NOT|NOT|NO|NEVER|AVOID)\s+BUY\b", n):
+            return False
+        return (
+            "ALSO BUY" in n
+            or ("SAME SL" in n and "BUY" in n)
+            or ("SAME STOP" in n and "BUY" in n)
+            or ("SAME TARGET" in n and "BUY" in n and "ALSO" in n)
+        )
+
+    @classmethod
+    def _extract_addon_buy_price(cls, text: str) -> float | None:
+        raw = str(text or "")
+        match = re.search(
+            r"\b(\d+(?:\.\d+)?)\s*(?:NEAR|AROUND|CMP)\b"
+            r"|\b(?:NEAR|AROUND|AT|CMP)\s+(\d+(?:\.\d+)?)"
+            r"|\bBUY\s+(?:NEAR\s+|AROUND\s+|AT\s+)?(\d+(?:\.\d+)?)",
+            raw,
+            re.IGNORECASE,
+        )
+        if match:
+            for group in match.groups():
+                if group:
+                    try:
+                        value = float(group)
+                    except (TypeError, ValueError):
+                        continue
+                    if value > 0:
+                        return value
+        return cls._extract_reentry_price(raw)
 
     def _is_revised_setup_reply(self, text: str) -> bool:
         """
@@ -889,7 +947,7 @@ class Assistant:
             else self._extract_signal_targets(revision)
         )
         if revision_targets:
-            data["targets"] = [float(x) for x in revision_targets[:3]]
+            data["targets"] = [float(x) for x in revision_targets[: self.MAX_SIGNAL_TARGETS]]
             data["target"] = float(revision_targets[0])
         else:
             try:
@@ -910,7 +968,7 @@ class Assistant:
                 except (TypeError, ValueError, IndexError):
                     entry_now = 0.0
                 usable = [t for t in fallback_targets if t > entry_now] or fallback_targets
-                data["targets"] = usable[:3]
+                data["targets"] = usable[: self.MAX_SIGNAL_TARGETS]
                 data["target"] = usable[0]
         logger.info(
             f"[STAGE 2] Revised entry levels: range={data.get('entry_range')} "
@@ -1584,6 +1642,17 @@ class Assistant:
         today = Assistant._today_ist()
         return "01", today.strftime("%b").upper(), str(today.year)
 
+    @classmethod
+    def _next_occurrence_of_month(cls, raw_month) -> tuple[str, str, str]:
+        """Keep the named month and roll the year to its next occurrence."""
+        month_abbr = cls._safe_month_abbr(raw_month)
+        month_num = int(cls._safe_month_num(month_abbr) or 0)
+        today = cls._today_ist()
+        if month_num < 1 or month_num > 12:
+            return cls._current_month_expiry()
+        year = today.year if month_num >= today.month else today.year + 1
+        return "01", month_abbr, str(year)
+
     def _apply_symbol_factory(self, data: dict) -> dict:
         strike = re.sub(r"[^\d]", "", str(data.get("strike", "") or ""))
         option_type = str(data.get("option_type", "") or "").upper()
@@ -1620,10 +1689,17 @@ class Assistant:
                 raw_day, raw_month, raw_year = new_day, new_month, new_year
         else:
             # Expiry was given — check if it has already passed.
-            # If so, roll forward to the nearest valid default (same as missing-expiry path).
-            if self._expiry_is_stale(raw_day, raw_month, raw_year):
+            # Month-only stock contracts stay valid through the named month.
+            month_only_stock = (not is_index) and self._is_placeholder_expiry_day(raw_day)
+            if month_only_stock:
+                stale = self._index_monthly_expiry_is_stale(raw_month, raw_year)
+            else:
+                stale = self._expiry_is_stale(raw_day, raw_month, raw_year)
+            if stale:
                 if is_index:
                     new_day, new_month, new_year = self._current_week_expiry(underlying)
+                elif month_only_stock or str(raw_month or "").strip():
+                    new_day, new_month, new_year = self._next_occurrence_of_month(raw_month)
                 else:
                     new_day, new_month, new_year = self._current_month_expiry()
                 logger.info(
@@ -2093,6 +2169,47 @@ Rules:
         text = str(message or "")
         return text, "", False, text
 
+    def _finalize_addon_buy(self, *, parent_src: str, tail: str) -> dict | None:
+        """Build a BUY that adds size at a new price using the parent SL and targets."""
+        contract = self._parent_contract(parent_src)
+        data = dict(contract) if contract else None
+        if not (data and self._has_symbol_fields(data)):
+            return None
+        data["is_trade"] = True
+        data["action"] = "BUY"
+        price = self._extract_addon_buy_price(tail)
+        if price and price > 0:
+            data["entry_range"] = [float(price), float(price)]
+            data["buy_range_min"] = float(price)
+            data["buy_range_max"] = float(price)
+        parent_sl = self._extract_signal_stop_loss(parent_src)
+        if parent_sl:
+            data["stop_loss"] = float(parent_sl)
+        parent_targets = self._extract_signal_targets(parent_src)
+        if parent_targets:
+            data["targets"] = [float(x) for x in parent_targets[: self.MAX_SIGNAL_TARGETS]]
+            data["target"] = float(parent_targets[0])
+        data = self._apply_entry_style(data, tail)
+        data = self._repair_undated_index_expiry(data, parent_src)
+        data = self._repair_index_expiry_year(data)
+        data = self._apply_alias_to_data(data)
+        data = self._apply_symbol_factory(data)
+        data, reason = self._validate_intent(
+            data,
+            child_text=tail,
+            parent_text=parent_src,
+            is_reply=True,
+            forced_action="BUY",
+        )
+        if not data:
+            logger.info(f"[STAGE 2] Add-on BUY rejected by validator: {reason}")
+            return None
+        logger.info(
+            f"[STAGE 2] Signal ready: ADDON BUY {data.get('stock')} "
+            f"range={data.get('entry_range')} sl={data.get('stop_loss')} tgt={data.get('target')}"
+        )
+        return data
+
     def _finalize_revised_buy(
         self,
         *,
@@ -2500,6 +2617,18 @@ Rules:
                 else:
                     logger.info("[STAGE 2] UPDATE_TGT: could not resolve instrument from parent — ignoring.")
                     return None
+
+        # Add-on buy reuses the parent contract and its SL / targets.
+        if has_context and tail.strip() and self._is_addon_buy_instruction(tail):
+            logger.info("[STAGE 2] Deterministic intent: BUY (add-on with same SL/target).")
+            addon = self._finalize_addon_buy(
+                parent_src=context_inner or parent_text,
+                tail=tail,
+            )
+            if addon:
+                return addon
+            logger.info("[STAGE 2] Add-on BUY: could not resolve instrument from parent — ignoring.")
+            return None
 
         # Re-entry / revised-setup replies reuse the parent instrument.
         # Child entry / SL / targets replace the original setup.
@@ -3092,7 +3221,7 @@ Return is_trade: false for:
                     signal_targets = self._extract_signal_targets(ladder_source)
                     logger.info(f"[STAGE 2] Parsed ladder targets from message: {signal_targets}")
                     if len(signal_targets) >= 2:
-                        data["targets"] = signal_targets[:3]
+                        data["targets"] = signal_targets[: self.MAX_SIGNAL_TARGETS]
                         data["target"] = float(signal_targets[0])
                         logger.info(f"[STAGE 2] Applied multi-target ladder: {data['targets']}")
             elif str(data.get("action") or "").upper() == "UPDATE_TGT":

@@ -300,7 +300,7 @@ class StateEngine:
             legacy["action"] = "UPDATE_TGT"
             legacy["target"] = new_tgt
             if new_targets:
-                legacy["targets"] = new_targets[:3]
+                legacy["targets"] = new_targets[:4]
             legacy["target_leg_index"] = int(signal.target_leg_index or 0)
             legacy["clear_stop_loss"] = bool(clear_sl)
             logger.info(f"[STAGE 3] Forwarding UPDATE_TGT {resolved} to executor.")
@@ -328,7 +328,7 @@ class StateEngine:
             old_tgt = td.get("target", 0)
             td["target"] = new_tgt
             if new_targets:
-                td["targets"] = new_targets[:3]
+                td["targets"] = new_targets[:4]
             if clear_sl:
                 td["stop_loss"] = 0.0
             item["trade_data"] = td

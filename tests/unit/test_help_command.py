@@ -55,6 +55,8 @@ class TestHelpCommandText(unittest.TestCase):
             "SIZING <ACCOUNT_ID> LOTS DEFAULT",
             "SPLIT 3 <T1:T2:T3>",
             "FNO NONE",
+            "QUEUE",
+            "CLEAR QUEUE / CLEAR PENDING",
             "CUTOFF FILL HH:MM",
             "DRYRUN ON",
             "KILL",
@@ -68,3 +70,7 @@ class TestHelpCommandText(unittest.TestCase):
         self.assertEqual(parse(dummy, "HELP"), "help")
         self.assertEqual(parse(dummy, "/help"), "help")
         self.assertEqual(parse(dummy, "HELP COMMANDS"), "help")
+        self.assertEqual(parse(dummy, "QUEUE"), "queue")
+        self.assertEqual(parse(dummy, "/queue"), "queue")
+        self.assertEqual(parse(dummy, "CLEAR QUEUE"), "clear_pending")
+        self.assertEqual(parse(dummy, "CLEAR PENDING"), "clear_pending")

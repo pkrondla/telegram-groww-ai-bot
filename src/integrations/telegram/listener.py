@@ -208,6 +208,13 @@ _OVERRIDE_COMMANDS = {
     "DRYRUN ON":  "dryrun_on",
     "DRYRUN OFF": "dryrun_off",
     "CLEAR PENDING": "clear_pending",
+    "CLEAR QUEUE": "clear_pending",
+    "QUEUE": "queue",
+    "PENDING": "queue",
+    "PENDING QUEUE": "queue",
+    "SHOW QUEUE": "queue",
+    "VIEW QUEUE": "queue",
+    "QUEUE STATUS": "queue",
 }
 _SIZE_OVERRIDE_FIXED_PHRASES = (
     "RISKY TRADE",
@@ -248,7 +255,8 @@ def _help_command_texts() -> tuple[str, str]:
         "- REARM — re-arm missing OCO protection\n"
         "- VOLSL DROP — cancel all OCO legs now (open-auction; ignores today's idempotency)\n"
         "- VOLSL REARM — re-arm OCO with sl_true now (post-auction; ignores today's idempotency)\n"
-        "- CLEAR PENDING — clear the pending entry queue\n\n"
+        "- QUEUE — list pending entries and management retries\n"
+        "- CLEAR QUEUE / CLEAR PENDING — clear the pending entry queue\n\n"
         "P&L\n"
         "- PROFIT WEEK — last 7 days realized P&L by symbol\n"
         "- PROFIT MONTH — current month realized P&L by symbol\n"
@@ -1790,16 +1798,33 @@ class BotListener:
             for _account_id, rt in self.multi_account.runtimes().items():
                 rt.trader.execute_orders = True
             await self.notifier.send("DRY RUN disabled. LIVE entry orders are now active.")
+        elif command == "queue":
+            parts = []
+            for account_id, rt in self.multi_account.runtimes().items():
+                detail = await asyncio.to_thread(rt.trader.describe_pending_queue)
+                parts.append(f"[{account_id}]\n{detail}")
+            await self.notifier.send("Queue\n\n" + "\n\n".join(parts) if parts else "Queue\nNo accounts loaded.")
         elif command == "clear_pending":
             parts = []
             total_removed = 0
             for account_id, rt in self.multi_account.runtimes().items():
+                before = await asyncio.to_thread(rt.trader._load_pending)
+                symbols = []
+                for item in before or []:
+                    if not isinstance(item, dict):
+                        continue
+                    symbol = rt.trader._pending_item_display_symbol(item)
+                    if symbol:
+                        symbols.append(symbol)
                 removed = await asyncio.to_thread(rt.trader.clear_pending_entries)
                 total_removed += int(removed or 0)
-                parts.append(f"[{account_id}] removed={removed}")
+                shown = ", ".join(symbols) if symbols else "none"
+                parts.append(f"[{account_id}] removed={removed} | {shown}")
             await self.notifier.send(
                 "Pending entry queue cleared\n"
-                f"Removed {total_removed} queued item(s).\n" + "\n".join(parts)
+                f"Removed {total_removed} queued item(s).\n"
+                + "\n".join(parts)
+                + "\nManagement retries were left in place."
             )
             logger.info(f"[STAGE 1] Admin clear_pending executed: removed={total_removed}")
 

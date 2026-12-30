@@ -9276,6 +9276,129 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     return str(s)
         return None
 
+    @staticmethod
+    def _queue_minutes_left(expires_at) -> str:
+        try:
+            left = max(0, int(float(expires_at or 0) - time.time()))
+        except (TypeError, ValueError):
+            return "expiry unknown"
+        mins, secs = divmod(left, 60)
+        if mins:
+            return f"expires in {mins} min"
+        return f"expires in {secs}s"
+
+    @staticmethod
+    def _queue_price(value) -> str:
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            return "-"
+        if price <= 0:
+            return "-"
+        return f"{price:.2f}"
+
+    def _pending_item_quote(self, item: dict) -> tuple[str, str, str, float]:
+        """Return exchange, symbol, segment, and LTP for one queued entry."""
+        kind = str(item.get("kind") or "")
+        if kind == "spread":
+            idx = int(item.get("leg_index") or 0)
+            resolved = item.get("resolved_legs") or []
+            leg = resolved[idx] if 0 <= idx < len(resolved) and isinstance(resolved[idx], dict) else {}
+            exchange = str(leg.get("exchange") or "")
+            symbol = str(leg.get("trading_symbol") or "")
+            segment = str(leg.get("segment") or "")
+        else:
+            exchange = str(item.get("exchange") or "")
+            symbol = str(item.get("trading_symbol") or self._pending_item_display_symbol(item) or "")
+            segment = str(item.get("segment") or "")
+        ltp = 0.0
+        if exchange and symbol and segment:
+            try:
+                ltp = float(self._fetch_ltp(exchange, symbol, segment) or 0.0)
+            except Exception as e:
+                logger.warning(f"[QUEUE] LTP read failed for {symbol}: {e}")
+        return exchange, symbol, segment, ltp
+
+    def _describe_pending_entry(self, index: int, item: dict) -> str:
+        kind = str(item.get("kind") or "single")
+        td = item.get("trade_data") if isinstance(item.get("trade_data"), dict) else {}
+        legs = item.get("legs") if isinstance(item.get("legs"), list) else []
+        leg_index = int(item.get("leg_index") or 0)
+        if kind == "spread" and 0 <= leg_index < len(legs) and isinstance(legs[leg_index], dict):
+            td = legs[leg_index]
+        symbol = self._pending_item_display_symbol(item) or str(td.get("trading_symbol") or td.get("stock") or "unknown")
+        action = str(td.get("action") or "BUY").upper()
+        _, _, _, ltp = self._pending_item_quote(item)
+        low = td.get("buy_range_min") or (td.get("entry_range") or [0, 0])[0]
+        high = td.get("buy_range_max") or ((td.get("entry_range") or [0, 0])[1] if len(td.get("entry_range") or []) > 1 else low)
+        if kind == "limit_single":
+            wait = f"resting LIMIT @ {self._queue_price(item.get('limit_price'))}"
+            if item.get("groww_order_id"):
+                wait += f" | order={item.get('groww_order_id')}"
+        elif ltp > 0:
+            wait = self._pending_wait_reason(td, ltp, low, high)
+        elif self._is_breakout_entry(td) and action == "BUY":
+            bounds = self._breakout_entry_bounds(td)
+            trigger = bounds[0] if bounds else low
+            wait = f"waiting for trigger {trigger}"
+        else:
+            wait = f"waiting for range {low}-{high}"
+        if item.get("cancel_requested"):
+            wait = f"cancel pending ({item.get('cancel_requested')}); {wait}"
+        channel = item.get("signal_channel_id") or td.get("signal_channel_id") or ""
+        qty = td.get("quantity") or item.get("quantity") or ""
+        targets = self._signal_targets(td)
+        t1 = self._queue_price(targets[0] if targets else td.get("target"))
+        spread_note = ""
+        if kind == "spread":
+            spread_note = f" | spread leg {leg_index + 1}/{max(len(legs), 1)}"
+        ltp_text = self._queue_price(ltp) if ltp > 0 else "unavailable"
+        lines = [
+            f"{index}. {symbol} | {action}{spread_note}",
+            f"   {wait}",
+            (
+                f"   LTP={ltp_text} | range={self._queue_price(low)}-{self._queue_price(high)} | "
+                f"SL={self._queue_price(td.get('stop_loss'))} | T1={t1}"
+            ),
+        ]
+        extra = [self._queue_minutes_left(item.get("expires_at"))]
+        if qty:
+            extra.append(f"qty={qty}")
+        if channel:
+            extra.append(f"ch={channel}")
+        if item.get("id"):
+            extra.append(f"id={item.get('id')}")
+        lines.append("   " + " | ".join(extra))
+        return "\n".join(lines)
+
+    def describe_pending_queue(self) -> str:
+        """Admin view of entries and management actions that have not finished."""
+        entries = [item for item in self._load_pending() if isinstance(item, dict)]
+        retries = [item for item in self._load_pending_management() if isinstance(item, dict)]
+        lines = [f"Pending entries ({len(entries)})"]
+        if not entries:
+            lines.append("No pending entries.")
+        else:
+            for index, item in enumerate(entries, start=1):
+                lines.append(self._describe_pending_entry(index, item))
+        lines.append("")
+        lines.append(f"Management retries ({len(retries)})")
+        if not retries:
+            lines.append("No management retries.")
+        else:
+            for index, item in enumerate(retries, start=1):
+                symbol = str(item.get("symbol") or "unknown")
+                action = str(item.get("action") or "").upper() or "ACTION"
+                attempts = int(item.get("attempt_count") or 0)
+                err = str(item.get("last_error") or "").strip()
+                detail = f"{index}. {symbol} | {action} | attempts={attempts} | {self._queue_minutes_left(item.get('expires_at'))}"
+                if item.get("id"):
+                    detail += f" | id={item.get('id')}"
+                lines.append(detail)
+                if err:
+                    lines.append(f"   last error: {err[:180]}")
+        return "\n".join(lines)
+
     def process_pending_queue(self) -> list[str]:
         """
         Poll queued entries; execute when LTP enters range. Returns admin-facing messages.

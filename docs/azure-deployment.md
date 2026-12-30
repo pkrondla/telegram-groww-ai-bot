@@ -260,10 +260,12 @@ that page (under the *Generate API key* dropdown), then store:
 `index_order_lots` and `stock_order_lots` are optional. When set, that account
 uses those fixed-mode lot counts. When omitted, it uses `INDEX_ORDER_LOTS_COUNT`
 and `STOCK_ORDER_LOTS_COUNT`. Admin commands `SIZING <ACCOUNT_ID> INDEX|STOCK LOTS <n>`
-and `SIZING <ACCOUNT_ID> LOTS DEFAULT` update the running process and `.env` when
-that file exists. A later CD deploy rewrites `.env` from `GROWW_ACCOUNTS_JSON`,
-so persist the same per-account lots in the GitHub variable if they should
-survive a redeploy.
+and `SIZING <ACCOUNT_ID> LOTS DEFAULT` update the running process, `.env` when
+that file exists, and `account_settings.json` beside the trade database.
+A later CD deploy rewrites `.env` from `GROWW_ACCOUNTS_JSON`. Startup then
+reapplies the saved lots, capital, and enabled state from `account_settings.json`.
+GitHub `GROWW_ACCOUNTS_JSON` remains the source for account ids, API keys,
+TOTP secrets, and IPs.
 
 When two or more accounts are enabled, each object also needs a unique
 `source_ip` (private IPv4 on the bot host) and `static_ip` (the Elastic IP
@@ -271,11 +273,10 @@ registered on that Groww account). The bot binds that account's Groww calls to
 `source_ip` so Groww sees `static_ip`.
 
 Admin commands `ACCOUNT ENABLE <ACCOUNT_ID>` and `ACCOUNT DISABLE <ACCOUNT_ID>`
-update `enabled` in the running process and in `.env` when that file exists.
-Disable skips new entries and still manages open trades. At least one account
-must stay enabled. A later CD deploy rewrites `.env` from `GROWW_ACCOUNTS_JSON`,
-so persist the same `enabled` values in the GitHub variable if they should
-survive a redeploy.
+update `enabled` in the running process, in `.env` when that file exists, and in
+`account_settings.json`. Disable skips new entries and still manages open trades.
+At least one account must stay enabled. A later deploy keeps the saved enabled
+state.
 
 - `api_key` is the TOTP token; `totp_secret` is the base32 secret Groww shows once.
 - The old `api_key` + `api_secret` login is no longer supported; the bot refuses to start

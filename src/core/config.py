@@ -8,6 +8,8 @@ from src.core.env_file import (
     SignalChannel,
     dotenv_path,
     format_signal_channels,
+    load_account_settings_overrides,
+    load_entry_gate_overrides,
     load_fixed_lots_overrides,
     load_target_policy_overrides,
     load_telegram_chat_overrides,
@@ -18,6 +20,7 @@ from src.core.env_file import (
     persist_env_bool,
     persist_env_value,
     remove_env_var,
+    save_entry_gates,
     save_fixed_lots,
     save_target_policy,
     save_telegram_chats,
@@ -293,10 +296,18 @@ class Config:
         written = persist_env_bool("NEW_ENTRY_CUTOFF_ENABLED", new_enabled)
         written = persist_env_value("NEW_ENTRY_CUTOFF_IST", new_cutoff) or written
         written = persist_env_value("NEW_ENTRY_FILL_DEADLINE_IST", new_fill) or written
+        gate_path = save_entry_gates(
+            index_fno_enabled=cls.INDEX_FNO_ENABLED,
+            stock_fno_enabled=cls.STOCK_FNO_ENABLED,
+            cutoff_enabled=new_enabled,
+            cutoff_ist=new_cutoff,
+            fill_deadline_ist=new_fill,
+            db_path=os.getenv("DB_PATH") or cls.DB_PATH,
+        )
         persist_note = (
-            f"Saved to {dotenv_path()}."
+            f"Saved to {dotenv_path()} and {gate_path.name}."
             if written
-            else f"No .env file at {dotenv_path()} — applied for this process only."
+            else f"Saved to {gate_path.name}."
         )
         state = "ON" if new_enabled else "OFF"
         return (
@@ -719,6 +730,12 @@ def _lots_count_from_env(key: str, current: int) -> int:
     return value if value >= 1 else max(1, int(current))
 
 
+load_account_settings_overrides(Config.DB_PATH)
+Config.GROWW_ACCOUNTS_JSON = os.getenv("GROWW_ACCOUNTS_JSON", "").strip()
+load_entry_gate_overrides(Config.DB_PATH)
+Config.INDEX_FNO_ENABLED = os.getenv("INDEX_FNO_ENABLED", "true").lower() == "true"
+Config.STOCK_FNO_ENABLED = os.getenv("STOCK_FNO_ENABLED", "true").lower() == "true"
+Config.NEW_ENTRY_CUTOFF_ENABLED = os.getenv("NEW_ENTRY_CUTOFF_ENABLED", "true").lower() == "true"
 load_fixed_lots_overrides(Config.DB_PATH)
 Config.INDEX_ORDER_LOTS_COUNT = _lots_count_from_env(
     "INDEX_ORDER_LOTS_COUNT", Config.INDEX_ORDER_LOTS_COUNT

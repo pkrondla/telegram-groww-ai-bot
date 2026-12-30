@@ -354,6 +354,182 @@ def telegram_chats_path(db_path: str | None = None) -> Path:
     return Path(raw).expanduser().parent / "telegram_chats.json"
 
 
+def _runtime_dir(db_path: str | None = None) -> Path:
+    raw = str(db_path if db_path is not None else (os.getenv("DB_PATH") or "trading_bot.db"))
+    return Path(raw).expanduser().parent
+
+
+def account_settings_path(db_path: str | None = None) -> Path:
+    """Admin account overrides beside the SQLite database."""
+    return _runtime_dir(db_path) / "account_settings.json"
+
+
+def entry_gates_path(db_path: str | None = None) -> Path:
+    """Admin F&O and cutoff overrides beside the SQLite database."""
+    return _runtime_dir(db_path) / "entry_gates.json"
+
+
+def _read_json_object(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _account_bool(value, default: bool = True) -> bool:
+    parsed = parse_env_bool(value)
+    if parsed is None:
+        return default if value is None else bool(value)
+    return parsed
+
+
+def save_account_settings_from_json(raw_json: str, db_path: str | None = None) -> Path:
+    """
+    Store admin-owned account fields from the current GROWW_ACCOUNTS_JSON.
+
+    Credentials, IPs, and the account list stay in the deploy JSON. This file
+    keeps lots, capital, and enabled across a deploy that rewrites that JSON.
+    A missing lot key is stored as null so a later DEFAULT clear is not undone
+    by lots that are still present in GitHub.
+    """
+    data = json.loads(str(raw_json or "").strip() or "[]")
+    if not isinstance(data, list):
+        raise ValueError("GROWW_ACCOUNTS_JSON must be a JSON array.")
+    accounts: dict[str, dict] = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        account_id = str(item.get("account_id") or "").strip()
+        if not account_id:
+            continue
+        try:
+            capital = max(0.0, float(item.get("account_capital_inr") or 0))
+        except (TypeError, ValueError):
+            capital = 0.0
+        row = {
+            "enabled": _account_bool(item.get("enabled"), True),
+            "account_capital_inr": capital,
+            "index_order_lots": None,
+            "stock_order_lots": None,
+        }
+        for key, cap_key, default_cap in (
+            ("index_order_lots", "INDEX_MAX_LOTS", 999),
+            ("stock_order_lots", "STOCK_MAX_LOTS", 999),
+        ):
+            if key not in item or item.get(key) is None or (
+                isinstance(item.get(key), str) and not str(item.get(key)).strip()
+            ):
+                continue
+            parsed = parse_fixed_lots(item.get(key), cap=_env_positive_int(cap_key, default_cap))
+            if parsed is not None:
+                row[key] = parsed
+        accounts[account_id] = row
+    path = account_settings_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"accounts": accounts}, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def apply_account_settings(raw_json: str, db_path: str | None = None) -> str:
+    """Overlay saved admin account fields onto the deploy account JSON."""
+    payload = str(raw_json or "").strip()
+    if not payload:
+        return payload
+    saved = _read_json_object(account_settings_path(db_path))
+    if not saved:
+        return payload
+    rows = saved.get("accounts")
+    if not isinstance(rows, dict) or not rows:
+        return payload
+    data = json.loads(payload)
+    if not isinstance(data, list):
+        raise ValueError("GROWW_ACCOUNTS_JSON must be a JSON array.")
+    by_id = {str(key).strip().lower(): value for key, value in rows.items() if isinstance(value, dict)}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        account_id = str(item.get("account_id") or "").strip()
+        row = by_id.get(account_id.lower())
+        if not row:
+            continue
+        if "enabled" in row:
+            item["enabled"] = _account_bool(row.get("enabled"), True)
+        if "account_capital_inr" in row:
+            try:
+                item["account_capital_inr"] = max(0.0, float(row.get("account_capital_inr") or 0))
+            except (TypeError, ValueError):
+                pass
+        for key, cap_key in (("index_order_lots", "INDEX_MAX_LOTS"), ("stock_order_lots", "STOCK_MAX_LOTS")):
+            if key not in row:
+                continue
+            if row.get(key) is None:
+                item.pop(key, None)
+                continue
+            parsed = parse_fixed_lots(row.get(key), cap=_env_positive_int(cap_key, 999))
+            if parsed is not None:
+                item[key] = parsed
+    return json.dumps(data, separators=(",", ":"))
+
+
+def load_account_settings_overrides(db_path: str | None = None) -> None:
+    """Apply saved account lots, capital, and enabled state over the deploy JSON."""
+    raw = str(os.getenv("GROWW_ACCOUNTS_JSON") or "").strip()
+    if not raw:
+        return
+    try:
+        merged = apply_account_settings(raw, db_path)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return
+    if merged:
+        os.environ["GROWW_ACCOUNTS_JSON"] = merged
+
+
+def save_entry_gates(
+    *,
+    index_fno_enabled: bool,
+    stock_fno_enabled: bool,
+    cutoff_enabled: bool,
+    cutoff_ist: str,
+    fill_deadline_ist: str,
+    db_path: str | None = None,
+) -> Path:
+    path = entry_gates_path(db_path)
+    payload = {
+        "index_fno_enabled": bool(index_fno_enabled),
+        "stock_fno_enabled": bool(stock_fno_enabled),
+        "new_entry_cutoff_enabled": bool(cutoff_enabled),
+        "new_entry_cutoff_ist": str(cutoff_ist),
+        "new_entry_fill_deadline_ist": str(fill_deadline_ist),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def load_entry_gate_overrides(db_path: str | None = None) -> None:
+    """Apply saved F&O gates and cutoff times over process env."""
+    data = _read_json_object(entry_gates_path(db_path))
+    if not data:
+        return
+    for json_key, env_key in (
+        ("index_fno_enabled", "INDEX_FNO_ENABLED"),
+        ("stock_fno_enabled", "STOCK_FNO_ENABLED"),
+        ("new_entry_cutoff_enabled", "NEW_ENTRY_CUTOFF_ENABLED"),
+    ):
+        parsed = parse_env_bool(data.get(json_key))
+        if parsed is not None:
+            os.environ[env_key] = "true" if parsed else "false"
+    cutoff = str(data.get("new_entry_cutoff_ist") or "").strip()
+    fill = str(data.get("new_entry_fill_deadline_ist") or "").strip()
+    if re.fullmatch(r"\d{1,2}:\d{2}", cutoff):
+        os.environ["NEW_ENTRY_CUTOFF_IST"] = cutoff
+    if re.fullmatch(r"\d{1,2}:\d{2}", fill):
+        os.environ["NEW_ENTRY_FILL_DEADLINE_IST"] = fill
+
+
 def parse_chat_id(raw) -> int | None:
     """Telegram chat ids are non-zero integers. Channel ids are negative."""
     if isinstance(raw, bool) or raw is None:
@@ -514,6 +690,7 @@ def persist_account_capital(
         update_env_var("GROWW_ACCOUNTS_JSON", new_json, env_path)
         env_file_written = True
 
+    save_account_settings_from_json(new_json)
     return new_json, changed, env_file_written
 
 
@@ -600,6 +777,7 @@ def persist_account_fixed_lots(
         update_env_var("GROWW_ACCOUNTS_JSON", new_json, env_path)
         env_file_written = True
 
+    save_account_settings_from_json(new_json)
     return new_json, matched_id, env_file_written
 
 
@@ -622,4 +800,5 @@ def persist_account_enabled(
         update_env_var("GROWW_ACCOUNTS_JSON", new_json, env_path)
         env_file_written = True
 
+    save_account_settings_from_json(new_json)
     return new_json, matched_id, env_file_written

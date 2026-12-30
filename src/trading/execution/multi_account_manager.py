@@ -143,9 +143,9 @@ class MultiAccountExecutionManager:
 
         scope = account_id or "all accounts"
         persist_note = (
-            f"Saved to {env_file.dotenv_path()}."
+            f"Saved to {env_file.dotenv_path()} and account_settings.json."
             if env_file_written
-            else f"No .env file at {env_file.dotenv_path()} — applied for this process only."
+            else "Saved to account_settings.json."
         )
         changed_text = ", ".join(changed_ids)
         return (
@@ -260,17 +260,16 @@ class MultiAccountExecutionManager:
             runtime.trader.stock_order_lots = updated.stock_order_lots
 
         persist_note = (
-            f"Saved to {env_file.dotenv_path()}."
+            f"Saved to {env_file.dotenv_path()} and account_settings.json."
             if env_file_written
-            else f"No .env file at {env_file.dotenv_path()} — applied for this process only."
+            else "Saved to account_settings.json."
         )
         return (
             "Account fixed lots\n"
             f"{self._fixed_lots_line(updated)}\n\n"
             f"{persist_note} Applies immediately for new entries and on restart.\n"
             "Open trades and queued orders keep their current quantity.\n"
-            "A later CD deploy rewrites .env from GROWW_ACCOUNTS_JSON, so keep the "
-            "same per-account lots in that GitHub variable if they should survive."
+            "A later deploy keeps these per-account lots."
         )
 
     def accounts_summary(self) -> str:
@@ -333,9 +332,9 @@ class MultiAccountExecutionManager:
                 self._runtimes[updated.account_id].config = updated
 
         persist_note = (
-            f"Saved to {env_file.dotenv_path()}."
+            f"Saved to {env_file.dotenv_path()} and account_settings.json."
             if env_file_written
-            else f"No .env file at {env_file.dotenv_path()} — applied for this process only."
+            else "Saved to account_settings.json."
         )
         if enabled:
             action = (

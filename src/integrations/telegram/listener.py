@@ -1153,10 +1153,17 @@ class BotListener:
             Config.STOCK_FNO_ENABLED = bool(stock)
             if env_file.persist_env_bool("STOCK_FNO_ENABLED", Config.STOCK_FNO_ENABLED):
                 written = True
+        gate_path = env_file.save_entry_gates(
+            index_fno_enabled=Config.INDEX_FNO_ENABLED,
+            stock_fno_enabled=Config.STOCK_FNO_ENABLED,
+            cutoff_enabled=Config.NEW_ENTRY_CUTOFF_ENABLED,
+            cutoff_ist=Config.cutoff_hhmm(),
+            fill_deadline_ist=Config.fill_deadline_hhmm(),
+        )
         persist_note = (
-            f"Saved to {env_file.dotenv_path()}."
+            f"Saved to {env_file.dotenv_path()} and {gate_path.name}."
             if written
-            else f"No .env file at {env_file.dotenv_path()} — applied for this process only."
+            else f"Saved to {gate_path.name}."
         )
         extra_parts: list[str] = []
         if index is False or stock is False:

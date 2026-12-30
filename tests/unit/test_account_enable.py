@@ -143,7 +143,11 @@ class TestAccountEnabledJson(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env_path = Path(tmp) / ".env"
             env_path.write_text(f"GROWW_ACCOUNTS_JSON={raw}\n", encoding="utf-8")
-            with patch.dict(os.environ, {"DOTENV_PATH": str(env_path)}, clear=False):
+            with patch.dict(
+                os.environ,
+                {"DOTENV_PATH": str(env_path), "DB_PATH": str(Path(tmp) / "trading_bot.db")},
+                clear=False,
+            ):
                 new_json, matched, written = persist_account_enabled(raw, "acc2", False)
             self.assertTrue(written)
             self.assertEqual(matched, "acc2")
@@ -196,7 +200,14 @@ class TestAccountRuntimeToggle(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.env_path = Path(self.tmp.name) / ".env"
         self.env_path.write_text(f"GROWW_ACCOUNTS_JSON={self.raw}\n", encoding="utf-8")
-        self.env_patch = patch.dict(os.environ, {"DOTENV_PATH": str(self.env_path)}, clear=False)
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "DOTENV_PATH": str(self.env_path),
+                "DB_PATH": str(Path(self.tmp.name) / "trading_bot.db"),
+            },
+            clear=False,
+        )
         self.env_patch.start()
         self.trader_patch = patch(
             "src.trading.execution.multi_account_manager.Trader",

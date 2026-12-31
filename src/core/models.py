@@ -83,6 +83,7 @@ class TradeSignal:
     entry_style: str = ""
     trail_policy: bool = False
     reentry: bool = False
+    hold_for_active: bool = False
     split_signal_id: str = ""
 
     # Parser metadata
@@ -161,6 +162,7 @@ class TradeSignal:
             entry_style=str(data.get("entry_style", "") or "").upper(),
             trail_policy=bool(data.get("trail_policy")),
             reentry=bool(data.get("reentry")),
+            hold_for_active=bool(data.get("hold_for_active")),
             raw_child_text=raw_child,
             raw_parent_text=raw_parent,
             is_reply=is_reply,
@@ -225,6 +227,7 @@ class TradeSignal:
             "entry_style": str(self.entry_style or "").upper(),
             "trail_policy": bool(self.trail_policy),
             "reentry": bool(self.reentry),
+            "hold_for_active": bool(self.hold_for_active),
             "raw_child_text": str(self.raw_child_text or ""),
             "raw_parent_text": str(self.raw_parent_text or ""),
             **({"split_signal_id": self.split_signal_id} if self.split_signal_id else {}),

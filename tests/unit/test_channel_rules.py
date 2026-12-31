@@ -1,4 +1,4 @@
-"""Channel trading rules: entry at the given level only, and SL trailing on multi-lot trades."""
+"""Channel trading rules: wait for the given level, a short pullback if price overshoots a little, and SL trailing on multi-lot trades."""
 from __future__ import annotations
 
 import asyncio
@@ -46,10 +46,22 @@ def test_plain_buy_at_level_or_in_buffer_enters(trader, price):
     assert [o["order_type"] for o in buys(trader)] == ["MARKET"]
 
 
-def test_plain_buy_above_level_does_not_wait_for_pullback(trader):
+def test_plain_buy_slightly_above_level_waits_then_enters_on_pullback(trader):
     trader.price = 112.0
     msg = trader._execute_option_entry(entry())
-    assert "SKIP BUY" in msg and "pullback" in msg
+    assert "Waiting for a pullback" in msg
+    assert trader._load_pending()
+    assert not trader.client.orders
+    trader.price = 106.0
+    trader.process_pending_queue()
+    assert [o["order_type"] for o in buys(trader)] == ["MARKET"]
+    assert not trader._load_pending()
+
+
+def test_plain_buy_far_above_level_does_not_wait_for_pullback(trader):
+    trader.price = 130.0
+    msg = trader._execute_option_entry(entry(target=150.0, targets=[150.0, 180.0]))
+    assert "SKIP BUY" in msg and "Not waiting for a pullback" in msg
     trader.price = 105.0
     trader.process_pending_queue()
     assert not trader.client.orders

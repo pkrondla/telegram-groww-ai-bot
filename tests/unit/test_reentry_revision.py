@@ -392,12 +392,46 @@ class TestReentryRevisionExecution(unittest.TestCase):
             observed_ltp=29.9,
         )
         engine = StateEngine(t)
-        msg = engine.process(_reentry_signal(reentry=False, entry_range=[46.0, 46.0]))
+        msg = engine.process(
+            _reentry_signal(
+                reentry=False,
+                entry_range=[35.0, 35.0],
+                stop_loss=15.0,
+                target=45.0,
+                targets=[45.0],
+            )
+        )
         self.assertIn("DUPLICATE", str(msg))
         pending = t._load_pending()
         self.assertEqual(len(pending), 1)
         trade_data = pending[0].get("trade_data") or {}
         self.assertEqual(list(trade_data.get("entry_range") or []), [35.0, 35.0])
+
+    def test_revised_buy_replaces_pending_setup(self):
+        t = _trader()
+        t._queue_single(
+            {
+                "action": "BUY",
+                "stock": WEEKLY_PE,
+                "trading_symbol": WEEKLY_PE,
+                "entry_range": [35.0, 35.0],
+                "entry_style": "BREAKOUT",
+                "stop_loss": 15.0,
+                "target": 45.0,
+                "signal_channel_id": CHANNEL,
+            },
+            "BSE",
+            WEEKLY_PE,
+            "FNO",
+            observed_ltp=29.9,
+        )
+        engine = StateEngine(t)
+        msg = engine.process(_reentry_signal(reentry=False, entry_range=[46.0, 46.0]))
+        self.assertNotIn("DUPLICATE", str(msg))
+        pending = t._load_pending()
+        self.assertEqual(len(pending), 1)
+        trade_data = pending[0].get("trade_data") or {}
+        self.assertEqual(float((trade_data.get("entry_range") or [0])[0]), 46.0)
 
 
 if __name__ == "__main__":

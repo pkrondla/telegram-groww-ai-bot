@@ -44,6 +44,7 @@ def setup(env, monkeypatch):
     traders = {"praveen-groww": first, "supraja-groww": second}
 
     monkeypatch.setattr(Config, "BOT_TOKEN", "", raising=False)
+    monkeypatch.setattr(Config, "SIGNAL_REORDER_WINDOW_SEC", 0, raising=False)
     monkeypatch.setattr(Config, "is_enabled_signal_chat", classmethod(lambda cls, cid: True))
     monkeypatch.setattr(Config, "signal_channels", classmethod(lambda cls: []))
     monkeypatch.setattr("src.integrations.telegram.listener.should_forward_signal_message", lambda *a: False)

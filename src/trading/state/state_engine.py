@@ -135,7 +135,11 @@ class StateEngine:
             reentry = bool(getattr(signal, "reentry", False))
             open_slice = self._has_open_slice(channel_id, symbol)
             pending_slice = self._has_pending_slice(channel_id, symbol)
-            if open_slice or (pending_slice and not reentry):
+            revised = False
+            checker = getattr(self._trader, "_pending_buy_is_revision", None)
+            if pending_slice and callable(checker):
+                revised = bool(checker(channel_id, symbol, signal.to_legacy_dict()))
+            if open_slice or (pending_slice and not reentry and not revised):
                 logger.info(
                     f"[STAGE 3] DUPLICATE: {symbol} already open or pending on channel {channel_id} — skipping."
                 )
@@ -143,22 +147,26 @@ class StateEngine:
                     f"⚠️ DUPLICATE: {symbol} already has an open or pending position on channel {channel_id}. "
                     "Signal ignored."
                 )
-            if pending_slice and reentry:
+            if pending_slice and (reentry or revised):
                 cancel = getattr(self._trader, "cancel_pending_entries_for_symbol", None)
+                reason = "REENTRY" if reentry else "REVISION"
                 if callable(cancel):
-                    notes = cancel(symbol, reason="REENTRY", channel_id=channel_id) or []
+                    notes = cancel(symbol, reason=reason, channel_id=channel_id) or []
                     if self._has_open_slice(channel_id, symbol) or self._has_pending_slice(channel_id, symbol):
                         logger.warning(
-                            f"[STAGE 3] Re-entry for {symbol} blocked: earlier entry filled or is unconfirmed."
+                            f"[STAGE 3] {reason.title()} for {symbol} blocked: earlier entry filled or is unconfirmed."
                         )
                         return "\n".join(
                             [f"⚠️ DUPLICATE: {symbol} earlier entry filled or its cancellation is unconfirmed. "
-                             "Re-entry ignored."] + [str(n) for n in notes]
+                             f"{reason.title()} ignored."] + [str(n) for n in notes]
                         )
                     logger.info(
-                        f"[STAGE 3] Re-entry replaced pending setup for {symbol} on channel {channel_id}: {notes}"
+                        f"[STAGE 3] {reason.title()} replaced pending setup for {symbol} on channel {channel_id}: {notes}"
                     )
 
+            remember = getattr(self._trader, "remember_channel_parent", None)
+            if callable(remember):
+                remember(channel_id, symbol)
             logger.info(f"[STAGE 3] Forwarding {signal.action} {symbol} to executor.")
             metrics.increment("trades_entered")
             return self._trader.execute_trade(signal.to_legacy_dict())
@@ -791,14 +799,31 @@ class StateEngine:
         if str(symbol or "").strip():
             return None
         active = self._trader._load_active_trades()
-        unique = self.unique_filled_active_symbol(active, self._current_channel())
+        channel_id = self._current_channel()
+        last_parent = ""
+        getter = getattr(self._trader, "last_channel_parent", None)
+        if callable(getter):
+            last_parent = str(getter(channel_id) or "")
+        if last_parent:
+            resolved_parent = self._resolve_active_symbol(last_parent)
+            if resolved_parent:
+                logger.info(
+                    f"[STAGE 3] Latest channel parent bind: '{symbol or '(empty)'}' → '{resolved_parent}'"
+                )
+                return resolved_parent
+            logger.info(
+                f"[STAGE 3] Latest channel parent {last_parent} is not the open book; "
+                "not binding a leftover trade."
+            )
+            return None
+        unique = self.unique_filled_active_symbol(active, channel_id)
         if unique:
             logger.info(
                 f"[STAGE 3] Unique active-book bind: '{symbol or '(empty)'}' → '{unique}'"
             )
             return unique
         if str(action or "").upper() == "EXIT_ALL":
-            recent = self.most_recent_filled_active_symbol(active, self._current_channel())
+            recent = self.most_recent_filled_active_symbol(active, channel_id)
             if recent:
                 logger.info(
                     f"[STAGE 3] EXIT_ALL recency bind: unresolved instrument → '{recent}'"

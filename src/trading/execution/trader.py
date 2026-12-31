@@ -2307,6 +2307,56 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             out["product"] = self.DEFAULT_PRODUCT
         return out
 
+    def _broker_open_sell_qty(self, symbol: str, product: str | None = None) -> int:
+        """Open covering sells already resting for this contract."""
+        if self.client is None:
+            return 0
+        want = broker_symbol(symbol)
+        total = 0
+        try:
+            rows = []
+            listed = getattr(self, "_pf_list", None)
+            if callable(listed):
+                rows = listed("regular", "FNO")
+            for order in rows:
+                if broker_symbol(str(order.get("trading_symbol") or "")) != want:
+                    continue
+                if str(order.get("transaction_type") or "SELL").upper() != "SELL":
+                    continue
+                status = str(order.get("order_status") or order.get("status") or "").upper()
+                if status in {"EXECUTED", "FILLED", "COMPLETED", "COMPLETE", "CANCELLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED"}:
+                    continue
+                total += max(0, int(float(order.get("quantity") or 0)) - int(float(order.get("filled_quantity") or 0)))
+        except Exception as exc:
+            logger.warning(f"[PROTECTION] Could not list open sells for {want}: {exc}")
+        try:
+            listed = getattr(self, "_pf_list", None)
+            smart = listed("smart", "FNO", status="ACTIVE") if callable(listed) else []
+            for order in smart:
+                if broker_symbol(str(order.get("trading_symbol") or "")) != want:
+                    continue
+                total += max(0, int(float(order.get("quantity") or 0)))
+        except Exception as exc:
+            logger.warning(f"[PROTECTION] Could not list open OCOs for {want}: {exc}")
+        return total
+
+    def _protection_qty_available(self, symbol: str, rec: dict | None, broker_qty: int) -> int:
+        owned = self._owned_open_qty_for_protection(rec, broker_qty)
+        live_sells = self._broker_open_sell_qty(symbol, self._record_product(rec or {}))
+        available = max(0, owned - live_sells)
+        if live_sells > owned > 0:
+            logger.warning(
+                f"[PROTECTION] {broker_symbol(symbol)}: sell orders cover {live_sells} vs owned {owned}."
+            )
+            alert = getattr(self, "_pf_alert", None)
+            if callable(alert):
+                alert(
+                    {},
+                    f"🚨 {broker_symbol(symbol)}: duplicate sell orders cover {live_sells} units "
+                    f"against owned {owned}. Check Groww.",
+                )
+        return available
+
     def _owned_open_qty_for_protection(self, rec: dict | None, broker_qty: int) -> int:
         """Owned remaining capped by this product's broker qty (for OCO size / exits)."""
         owned = self._owned_remaining_qty(rec)
@@ -2404,6 +2454,11 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         if qty <= 0:
             return False, None
         rec_norm = self._sync_protection_plan_from_progress(rec_norm, owned_open)
+        live_sells = self._broker_open_sell_qty(symbol, self._record_product(rec_norm))
+        if live_sells > owned_open > 0:
+            logger.warning(
+                f"[REARM] {symbol}: live sells {live_sells} exceed owned {owned_open}; repairing coverage."
+            )
         complete_before, reason_before = self._has_complete_oco_protection(
             symbol, rec_norm, qty, payload_cache=payload_cache
         )
@@ -2539,6 +2594,16 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                     f"qty={leg_qty} is not a multiple of lot_size={lot_size}."
                 )
                 continue
+            live_sells = self._broker_open_sell_qty(symbol, product_type)
+            if live_sells + leg_qty > broker_qty:
+                logger.warning(
+                    f"[REARM] Skip extra OCO for {symbol}: live sells {live_sells} + {leg_qty} "
+                    f"would exceed position {broker_qty}."
+                )
+                rearm_warnings.append(
+                    f"duplicate sell coverage blocked for {symbol}: {live_sells}+{leg_qty}>{broker_qty}"
+                )
+                break
             raw_tgt = float(leg.get("target_signal") or 0)
             eff_tgt = self._take_profit_order_price(raw_tgt)
             if eff_tgt <= 0:
@@ -4314,6 +4379,106 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 return True
         return False
 
+    def _pending_item_for_slice(self, channel_id: int, symbol: str) -> dict | None:
+        cid = int(channel_id or 0)
+        for item in self._load_pending():
+            if not isinstance(item, dict):
+                continue
+            item_symbol = broker_symbol(
+                item.get("trading_symbol") or (item.get("trade_data") or {}).get("trading_symbol") or ""
+            )
+            if not self._same_channel_contract(item_symbol, symbol):
+                continue
+            try:
+                item_channel = int(
+                    item.get("signal_channel_id")
+                    or (item.get("trade_data") or {}).get("signal_channel_id")
+                    or 0
+                )
+            except (TypeError, ValueError):
+                item_channel = 0
+            if item_channel in (0, cid) or not cid:
+                return item
+        return None
+
+    def _setup_levels(self, trade_data: dict | None) -> tuple:
+        data = trade_data or {}
+        er = data.get("entry_range") or [data.get("buy_range_min") or 0, data.get("buy_range_max") or 0]
+        try:
+            low = round(float(er[0] or 0), 2)
+            high = round(float(er[1] if len(er) > 1 else er[0] or 0), 2)
+        except (TypeError, ValueError, IndexError):
+            low, high = 0.0, 0.0
+        sl = round(float(data.get("stop_loss") or 0), 2)
+        targets = tuple(
+            round(float(t), 2)
+            for t in (data.get("targets") or ([data.get("target")] if data.get("target") else []))
+            if float(t or 0) > 0
+        )
+        return (low, high, sl, targets)
+
+    def _pending_buy_is_revision(self, channel_id: int, symbol: str, trade_data: dict) -> bool:
+        item = self._pending_item_for_slice(channel_id, symbol)
+        if not item:
+            return False
+        old = item.get("trade_data") if isinstance(item.get("trade_data"), dict) else {}
+        return self._setup_levels(old) != self._setup_levels(trade_data)
+
+    def remember_channel_parent(self, channel_id: int, symbol: str) -> None:
+        store = self.__dict__.setdefault("_last_channel_parent", {})
+        name = broker_symbol(symbol)
+        if name:
+            store[int(channel_id or 0)] = name
+
+    def last_channel_parent(self, channel_id: int) -> str:
+        store = self.__dict__.get("_last_channel_parent") or {}
+        return str(store.get(int(channel_id or 0)) or "")
+
+    def release_channel_breakout_hold(self, channel_id: int) -> list[str]:
+        notes: list[str] = []
+        changed = False
+        items = self._load_pending()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            td = item.get("trade_data") if isinstance(item.get("trade_data"), dict) else {}
+            try:
+                item_channel = int(item.get("signal_channel_id") or td.get("signal_channel_id") or 0)
+            except (TypeError, ValueError):
+                item_channel = 0
+            if channel_id and item_channel not in (0, int(channel_id)):
+                continue
+            if not self._is_breakout_entry(td):
+                continue
+            td["channel_active"] = True
+            td["hold_for_active"] = False
+            item["trade_data"] = td
+            changed = True
+            notes.append(f"Active released breakout hold for {item.get('trading_symbol')}.")
+        if changed:
+            self._save_pending(items)
+        return notes
+
+    def hold_channel_breakouts(self, channel_id: int) -> None:
+        items = self._load_pending()
+        changed = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            td = item.get("trade_data") if isinstance(item.get("trade_data"), dict) else {}
+            try:
+                item_channel = int(item.get("signal_channel_id") or td.get("signal_channel_id") or 0)
+            except (TypeError, ValueError):
+                item_channel = 0
+            if channel_id and item_channel not in (0, int(channel_id)):
+                continue
+            if self._is_breakout_entry(td):
+                td["hold_for_active"] = True
+                item["trade_data"] = td
+                changed = True
+        if changed:
+            self._save_pending(items)
+
     def _same_channel_contract(self, left: str, right: str) -> bool:
         """True when two Groww tokens are the same channel contract.
 
@@ -4490,6 +4655,47 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             return False
         return t1 > 0 and price >= t1
 
+    def _t1_reward_too_thin(self, trade_data: dict, ltp: float) -> bool:
+        if (trade_data.get("action") or "BUY").upper() != "BUY" or trade_data.get("spread_leg"):
+            return False
+        t1 = self._first_target_price(trade_data)
+        try:
+            price = float(ltp or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if t1 <= 0 or price <= 0 or price >= t1:
+            return False
+        reward = t1 - price
+        min_pts = float(getattr(Config, "ENTRY_MIN_T1_REWARD_PTS", 8.0) or 0.0)
+        if t1 < 250:
+            min_pts = min(min_pts, 4.0) if min_pts > 0 else 0.0
+        if min_pts > 0 and reward <= min_pts + 1e-9:
+            return True
+        return False
+
+    def _breakout_clear_to_enter(self, trade_data: dict, ltp: float) -> bool:
+        bounds = self._breakout_entry_bounds(trade_data)
+        if not bounds:
+            return False
+        trigger, _cap = bounds
+        price = float(ltp or 0.0)
+        if price < float(trigger):
+            return False
+        if self._buy_past_first_target(trade_data, price) or self._t1_reward_too_thin(trade_data, price):
+            return False
+        chase = float(getattr(Config, "ENTRY_BREAKOUT_CHASE_PTS", 5.0) or 0.0)
+        high = float(
+            trade_data.get("breakout_band_high")
+            or self._range_high(trade_data)
+            or trigger
+        )
+        ceiling = max(float(trigger), high) + max(chase, 0.0)
+        if trade_data.get("channel_active") or trade_data.get("breakout_confirmed"):
+            return True
+        if trade_data.get("hold_for_active") and price > ceiling:
+            return False
+        return price <= ceiling
+
     @staticmethod
     def _buy_at_or_below_stop(trade_data: dict, ltp: float) -> bool:
         if (trade_data.get("action") or "BUY").upper() != "BUY" or trade_data.get("spread_leg"):
@@ -4525,13 +4731,13 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             return False
         action = (trade_data.get("action") or "BUY").upper()
         if action == "BUY" and self._is_breakout_entry(trade_data):
-            if self._buy_past_first_target(trade_data, float(ltp)):
-                return False
-            bounds = self._breakout_entry_bounds(trade_data)
-            if not bounds:
-                return False
-            trigger, _cap = bounds
-            return float(ltp) >= float(trigger)
+            return self._breakout_clear_to_enter(trade_data, float(ltp))
+        if action == "BUY" and self._t1_reward_too_thin(trade_data, float(ltp)):
+            return False
+        if action == "BUY" and trade_data.get("pullback_wait"):
+            high = float(self._range_high(trade_data) or 0.0)
+            cap = high + max(0.0, float(getattr(Config, "ENTRY_BREAKOUT_BUFFER_PTS", 2.0) or 0.0))
+            return high > 0 and float(self._range_low(trade_data) or 0.0) <= float(ltp) <= cap
         return self._ltp_in_range(trade_data, ltp)
 
     def pending_needs_fast_poll(self) -> bool:
@@ -4559,7 +4765,16 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         if (trade_data.get("action") or "BUY").upper() == "BUY" and self._is_breakout_entry(trade_data):
             bounds = self._breakout_entry_bounds(trade_data)
             trigger = bounds[0] if bounds else low
+            if trade_data.get("hold_for_active") and not trade_data.get("channel_active"):
+                return f"waiting for Active / clear breakout at {trigger} (LTP={ltp})"
+            if float(ltp or 0) > float(trigger or 0):
+                return f"waiting for pullback toward trigger {trigger} (LTP={ltp})"
             return f"waiting for trigger {trigger} (LTP={ltp})"
+        if trade_data.get("pullback_wait"):
+            return f"waiting for pullback to {low}-{high} (LTP={ltp})"
+        if self._t1_reward_too_thin(trade_data, float(ltp or 0.0)):
+            t1 = self._first_target_price(trade_data)
+            return f"waiting for pullback; T1 {t1} is too close to LTP={ltp}"
         return f"LTP={ltp} not in range {low}-{high} — still waiting"
 
     def _pending_skip_reason(self, trade_data: dict, symbol: str, ltp: float) -> str | None:
@@ -6800,6 +7015,9 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             or "does not exist" in low
             or "not exist" in low
             or "not found" in low
+            or "placed today" in low
+            or "not from today" in low
+            or "order status is available only" in low
         )
 
     @serialized_protection
@@ -8822,8 +9040,18 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
 
         created_legs: list[dict] = []
         oco_warnings: list[str] = []
+        _, broker_qty = self._get_open_position_for_symbol(symbol, product=product_type)
         for leg in plan:
             leg_qty = int(leg["qty"])
+            live_sells = self._broker_open_sell_qty(symbol, product_type)
+            if broker_qty > 0 and live_sells + leg_qty > abs(int(broker_qty)):
+                warn = (
+                    f"OCO create blocked for {symbol}: live sells {live_sells} + {leg_qty} "
+                    f"would exceed position {broker_qty}."
+                )
+                logger.warning(f"[STAGE 4] {warn}")
+                oco_warnings.append(warn)
+                break
             leg_tgt_signal = float(leg["target_signal"])
             eff_tgt = self._take_profit_order_price(leg_tgt_signal)
             if eff_tgt <= 0:
@@ -9856,7 +10084,10 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             "id": str(uuid.uuid4())[:12],
             "kind": "single",
             "created_at": time.time(),
-            "expires_at": time.time() + Config.ENTRY_QUEUE_MAX_WAIT_MIN * 60,
+            "expires_at": time.time() + (
+                max(1, int(trade_data.get("queue_wait_min") or Config.ENTRY_QUEUE_MAX_WAIT_MIN))
+                * 60
+            ),
             "trade_data": copy.deepcopy(trade_data),
             "exchange": exchange,
             "trading_symbol": trading_symbol,
@@ -9870,14 +10101,17 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             if self._is_breakout_entry(trade_data)
             else int(Config.ENTRY_QUEUE_POLL_SEC)
         )
+        wait_min = max(1, int(trade_data.get("queue_wait_min") or Config.ENTRY_QUEUE_MAX_WAIT_MIN))
         if self._is_breakout_entry(trade_data):
             trigger = low
             wait_text = f"waiting for trigger {trigger}{ltp_text}"
+        elif trade_data.get("pullback_wait"):
+            wait_text = f"waiting for pullback to {low}-{high}{ltp_text}"
         else:
             wait_text = f"LTP not in range {low}-{high} yet{ltp_text}"
         return (
             f"⏳ Queued {action} {trading_symbol}: {wait_text}. "
-            f"Will retry every {poll_sec}s for up to {Config.ENTRY_QUEUE_MAX_WAIT_MIN} min.\n"
+            f"Will retry every {poll_sec}s for up to {wait_min} min.\n"
             f"{sizing_line}"
         )
 
@@ -10225,7 +10459,8 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
         reentry = bool(trade_data.get("reentry"))
         open_slice = action == "BUY" and self.has_open_slice(channel_id, found_symbol)
         pending_slice = action == "BUY" and self.has_pending_slice(channel_id, found_symbol)
-        if open_slice or (pending_slice and not reentry):
+        revised_pending = pending_slice and self._pending_buy_is_revision(channel_id, found_symbol, trade_data)
+        if open_slice or (pending_slice and not reentry and not revised_pending):
             logger.info(
                 f"[STAGE 4] DUPLICATE after series resolve: {found_symbol} already open or pending "
                 f"on channel {channel_id}."
@@ -10234,7 +10469,7 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 f"⚠️ DUPLICATE: {found_symbol} already has an open or pending position on channel {channel_id}. "
                 "Signal ignored."
             )
-        if pending_slice and reentry:
+        if pending_slice and (reentry or revised_pending):
             notes = self.cancel_pending_entries_for_symbol(
                 found_symbol, reason="REENTRY", channel_id=channel_id
             ) or []
@@ -10245,7 +10480,8 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                      "Re-entry ignored."] + list(notes)
                 )
             logger.info(
-                f"[STAGE 4] Re-entry replaced pending setup for {found_symbol} on channel {channel_id}."
+                f"[STAGE 4] {'Re-entry' if reentry else 'Revision'} replaced pending setup for "
+                f"{found_symbol} on channel {channel_id}."
             )
         merge_entry_data(trade_data)
         low, high = trade_data.get("entry_range", [0, 0])
@@ -10262,6 +10498,25 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             )
             return (
                 f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} already at/above T1={t1:.2f}."
+            )
+
+        if action == "BUY" and not trade_data.get("spread_leg") and self._t1_reward_too_thin(trade_data, float(ltp)):
+            t1 = self._first_target_price(trade_data)
+            logger.info(
+                f"[STAGE 4] {found_symbol}: LTP {ltp} leaves T1 {t1} with too little reward; waiting for a pullback."
+            )
+            if Config.ENTRY_QUEUE_ENABLED:
+                trade_data["pullback_wait"] = True
+                trade_data["queue_wait_min"] = int(getattr(Config, "ENTRY_PULLBACK_WAIT_MIN", 8) or 8)
+                queued = self._queue_single(
+                    trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
+                )
+                return (
+                    f"⏳ BUY {found_symbol}: LTP={float(ltp):.2f} leaves T1={t1:.2f} with almost no reward. "
+                    f"Waiting for a pullback.\n{queued}"
+                )
+            return (
+                f"⏭️ SKIP BUY {found_symbol}: LTP={float(ltp):.2f} leaves T1={t1:.2f} with almost no reward."
             )
 
         hold_note = ""
@@ -10292,9 +10547,11 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
             bounds = self._breakout_entry_bounds(trade_data)
             if bounds:
                 trigger, cap = bounds
+                original_high = float(self._range_high(trade_data) or cap)
                 trade_data["entry_range"] = [trigger, cap]
                 trade_data["buy_range_min"] = trigger
                 trade_data["buy_range_max"] = cap
+                trade_data["breakout_band_high"] = max(original_high, cap)
                 low, high = trigger, cap
                 t1 = self._first_target_price(trade_data)
                 logger.info(
@@ -10321,6 +10578,22 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                         f"⏭️ SKIP BUY {found_symbol}: breakout printed, LTP={float(ltp):.2f} "
                         f"already at/above T1={t1:.2f}."
                     )
+                if not self._breakout_clear_to_enter(trade_data, float(ltp)):
+                    logger.info(
+                        f"[STAGE 4] BREAKOUT {found_symbol}: LTP {ltp} is through {trigger} "
+                        "but not a clear fill; waiting for Active or a pullback."
+                    )
+                    if Config.ENTRY_QUEUE_ENABLED:
+                        queued = self._queue_single(
+                            trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
+                        )
+                        return (
+                            f"⏳ BUY {found_symbol}: Buy-above is waiting for Active or a clear breakout "
+                            f"near {trigger}. LTP={float(ltp):.2f}.\n{queued}"
+                        )
+                    return (
+                        f"⏳ SKIP: BUY {found_symbol} @ {ltp} is not a clear breakout of {trigger}."
+                    )
                 trade_data["breakout_triggered"] = True
                 logger.info(
                     f"[STAGE 4] BREAKOUT triggered for {found_symbol}: LTP {ltp} >= {trigger}"
@@ -10340,6 +10613,20 @@ class Trader(SplitProtectionMixin, ProtectionFallbackMixin):
                 logger.info(f"[STAGE 4] LTP {ltp} is within the entry buffer ({high}-{cap}) — placing order.")
                 return self._finalize_option_order(
                     trade_data, exchange, found_symbol, segment, ltp=float(ltp)
+                )
+            pullback_pts = float(getattr(Config, "ENTRY_PULLBACK_WAIT_PTS", 8.0) or 0.0)
+            if high > 0 and float(ltp) <= cap + pullback_pts and Config.ENTRY_QUEUE_ENABLED:
+                trade_data["pullback_wait"] = True
+                trade_data["queue_wait_min"] = int(getattr(Config, "ENTRY_PULLBACK_WAIT_MIN", 8) or 8)
+                logger.info(
+                    f"[STAGE 4] {found_symbol}: LTP {ltp} is slightly above {cap}; waiting for a pullback."
+                )
+                queued = self._queue_single(
+                    trade_data, exchange, found_symbol, segment, observed_ltp=float(ltp)
+                )
+                return (
+                    f"⏳ BUY {found_symbol}: LTP={float(ltp):.2f} is slightly above the buy level "
+                    f"{high:.2f}. Waiting for a pullback.\n{queued}"
                 )
             logger.info(f"[STAGE 4] SKIP BUY {found_symbol}: LTP {ltp} is above {cap}; not waiting for a pullback.")
             return (

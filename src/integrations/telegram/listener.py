@@ -355,6 +355,7 @@ class BotListener:
         self._recent_signal_texts: dict[tuple[int, str], float] = {}
         self._channel_titles: dict[int, str] = {}
         self._last_named_contract: dict[int, tuple[str, float]] = {}
+        self._channel_breakout_hold: dict[int, float] = {}
 
     @staticmethod
     def _parse_hhmm_ist(raw: str) -> tuple[int, int] | None:
@@ -1865,6 +1866,54 @@ class BotListener:
     # Main signal handler
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_channel_active_text(text: str) -> bool:
+        words = " ".join(re.sub(r"[^A-Z0-9]+", " ", str(text or "").upper()).split())
+        return words in {"ACTIVE", "ACTIVE NOW", "TRADE ACTIVE"}
+
+    @staticmethod
+    def _is_breakout_caution_text(text: str) -> bool:
+        n = " ".join(str(text or "").upper().split())
+        return any(
+            phrase in n
+            for phrase in (
+                "DON'T TAKE ON SPIKE",
+                "DONT TAKE ON SPIKE",
+                "WAIT FOR LEVEL",
+                "WAIT FOR CLEAR BREAKOUT",
+                "WAIT FOR THE LEVEL",
+            )
+        )
+
+    def _channel_hold_active(self, chat_id: int) -> bool:
+        holds = getattr(self, "_channel_breakout_hold", None) or {}
+        started = float(holds.get(int(chat_id), 0) or 0)
+        return bool(started) and (time.monotonic() - started) <= 30 * 60
+
+    def _apply_channel_entry_hold(self, chat_id: int, text: str) -> str:
+        holds = getattr(self, "_channel_breakout_hold", None)
+        if holds is None:
+            holds = {}
+            self._channel_breakout_hold = holds
+        manager = getattr(self, "multi_account", None)
+        runtimes = manager.enabled_runtimes() if manager is not None and hasattr(manager, "enabled_runtimes") else {}
+        if self._is_breakout_caution_text(text):
+            holds[int(chat_id)] = time.monotonic()
+            for rt in runtimes.values():
+                hold = getattr(rt.trader, "hold_channel_breakouts", None)
+                if callable(hold):
+                    hold(int(chat_id))
+            return "Channel asked to wait for a clear breakout; Buy-above entries will hold for Active."
+        if self._is_channel_active_text(text):
+            holds.pop(int(chat_id), None)
+            notes = []
+            for rt in runtimes.values():
+                release = getattr(rt.trader, "release_channel_breakout_hold", None)
+                if callable(release):
+                    notes.extend(release(int(chat_id)) or [])
+            return "Channel Active released Buy-above holds." + ((" " + "; ".join(notes)) if notes else "")
+        return ""
+
     def _split_coordinator(self) -> SplitSignalCoordinator:
         coordinator = getattr(self, "_split_signals", None)
         if coordinator is None:
@@ -2142,7 +2191,7 @@ class BotListener:
             return
 
         # Register before any await so concurrent channel messages can be paired
-        # in arrival order.
+        # in send-time / message-id order.
         split_entry = None
         split_fragment = None
         coordinator = self._split_coordinator()
@@ -2248,6 +2297,10 @@ class BotListener:
         if is_reply:
             logger.info(f"[STAGE 1] parent: {parent_text[:200]}")
 
+        hold_note = self._apply_channel_entry_hold(chat_id, child_text)
+        if hold_note:
+            logger.info(f"[STAGE 1] {hold_note}")
+
         # Sample LTP before the 1-3s parser so a brief T1 print can still lock SL.
         try:
             await self._run_single_lot_trail_now()
@@ -2305,6 +2358,11 @@ class BotListener:
         turn.signal = signal or None
         turn.parsed.set()
         if signal:
+            reorder_sec = float(getattr(Config, "SIGNAL_REORDER_WINDOW_SEC", 0) or 0)
+            if reorder_sec > 0 and not isinstance(event, _CatchupEvent):
+                await asyncio.sleep(reorder_sec)
+            if str(signal.action).upper() == "BUY" and self._channel_hold_active(chat_id):
+                signal.hold_for_active = True
             if not await coordinator.wait_turn(chat_id, turn):
                 logger.warning(
                     f"[STAGE 3] Timed out waiting for earlier messages on channel {chat_id}; continuing."

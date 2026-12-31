@@ -72,6 +72,13 @@ class Assistant:
         "STOP LOSS HIT",
         "SL TRIGGERED",
         "STOP LOSS TRIGGERED",
+        "TOUCH SL",
+        "TOUCHED SL",
+        "SL TOUCH",
+        "SL TOUCHED",
+        "HIT SL",
+        "HIT THE SL",
+        "SL HITTED",
         "BOOK PROFIT",
         "BOOKED PROFIT",
         "SQUARE OFF",
@@ -735,7 +742,30 @@ class Assistant:
         n = cls._normalize_for_match(text)
         if not n:
             return False
+        if cls._is_sl_hit_management_text(text):
+            return False
         return any(phrase in n for phrase in cls._REENTRY_PHRASES)
+
+    @classmethod
+    def _is_sl_hit_management_text(cls, text: str) -> bool:
+        n = cls._normalize_for_match(text)
+        if not n:
+            return False
+        return any(
+            phrase in n
+            for phrase in (
+                "SL HIT",
+                "STOPLOSS HIT",
+                "STOP LOSS HIT",
+                "TOUCH SL",
+                "TOUCHED SL",
+                "SL TOUCH",
+                "SL TOUCHED",
+                "HIT SL",
+                "SL TRIGGERED",
+                "STOPPED OUT",
+            )
+        )
 
     @classmethod
     def _is_addon_buy_instruction(cls, text: str) -> bool:
@@ -787,6 +817,8 @@ class Assistant:
         if self._detect_range_extend(raw) is not None:
             return False
         if self._detect_forced_intent(raw, raw):
+            return False
+        if self._is_sl_hit_management_text(raw):
             return False
         if self._is_reentry_instruction(raw):
             return True
@@ -2238,6 +2270,13 @@ Rules:
         data = dict(data)
         data["is_trade"] = True
         data["action"] = "BUY"
+        parent_contract = self._parent_contract(parent_src)
+        if parent_contract:
+            data.update({k: parent_contract[k] for k in self._CONTRACT_FIELDS if parent_contract.get(k)})
+            data = self._apply_symbol_factory(self._apply_alias_to_data(data))
+        data = self._reject_premium_as_strike(data, parent_src)
+        if not data:
+            return None
         child_price = self._extract_reentry_price(tail) or self._extract_breakout_trigger(tail)
         if child_price and child_price > 0:
             data["entry_range"] = [float(child_price), float(child_price)]
@@ -2292,13 +2331,62 @@ Rules:
         data = self._parse_signal_raw(message)
         if isinstance(data, dict):
             data = self._reuse_parent_contract(data, message)
-            return self._attach_signal_lots(data, message)
+            if isinstance(data, dict) and str(data.get("action") or "").upper() == "BUY":
+                _, parent, _, _ = self._coerce_message_parts(message)
+                checked = self._reject_premium_as_strike(data, parent)
+                if checked is None:
+                    return None
+                data = checked
+            return self._attach_signal_lots(data, message) if isinstance(data, dict) else data
         return data
 
     _CONTRACT_FIELDS = (
         "official_symbol", "stock", "trading_symbol", "strike", "option_type",
         "expiry_day", "expiry_month", "expiry_year", "expiry_format",
     )
+
+    _INDEX_MIN_STRIKE = {
+        "SENSEX": 10000,
+        "BANKEX": 10000,
+        "BANKNIFTY": 10000,
+        "NIFTY": 5000,
+        "FINNIFTY": 5000,
+        "MIDCPNIFTY": 3000,
+    }
+
+    def _strike_looks_like_premium(self, data: dict) -> bool:
+        underlying = str(data.get("official_symbol") or data.get("stock") or "").upper().strip()
+        strike_raw = re.sub(r"[^\d]", "", str(data.get("strike") or ""))
+        if not strike_raw or underlying not in self._INDEX_MIN_STRIKE:
+            trading = str(data.get("trading_symbol") or data.get("stock") or "").upper()
+            for root, floor in self._INDEX_MIN_STRIKE.items():
+                if trading.startswith(root):
+                    underlying = root
+                    break
+        floor = self._INDEX_MIN_STRIKE.get(underlying)
+        if not floor or not strike_raw:
+            return False
+        try:
+            return int(strike_raw) < int(floor)
+        except (TypeError, ValueError):
+            return False
+
+    def _reject_premium_as_strike(self, data: dict, parent: str = "") -> dict | None:
+        if not isinstance(data, dict) or not self._strike_looks_like_premium(data):
+            return data
+        contract = self._parent_contract(parent) if parent else None
+        if contract and not self._strike_looks_like_premium(contract):
+            repaired = {**data, **{k: contract[k] for k in self._CONTRACT_FIELDS if contract.get(k)}}
+            repaired = self._apply_symbol_factory(self._apply_alias_to_data(repaired))
+            logger.info(
+                f"[STAGE 2] Replaced premium-like strike {data.get('strike')} with parent "
+                f"{repaired.get('trading_symbol')}."
+            )
+            return repaired
+        logger.info(
+            f"[STAGE 2] Rejected index strike {data.get('strike')} because it looks like a premium."
+        )
+        return None
 
     def _parent_contract(self, parent: str) -> dict | None:
         """Contract of an already parsed entry signal, or a plain index contract in its text."""
@@ -2317,6 +2405,7 @@ Rules:
             (re.sub(r"\s+", "", m.group(1)), m.group(2), m.group(3))
             for m in re.finditer(
                 r"\b(BANK\s*NIFTY|FIN\s*NIFTY|MIDCP\s*NIFTY|NIFTY|SENSEX|BANKEX)\s+"
+                r"(?:AT\s+)?"
                 r"(?:\d{1,2}\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\s+|\d{1,2}\s+)?"
                 r"(\d{4,6})\s*(CE|PE)\b",
                 upper,
@@ -2343,6 +2432,19 @@ Rules:
             if inner.strip():
                 parent, child, is_reply = inner, tail, True
         action = str(data.get("action") or "").upper()
+        if action == "BUY" and is_reply:
+            contract = self._parent_contract(parent)
+            if contract:
+                data = {**data, **{k: contract[k] for k in self._CONTRACT_FIELDS if contract.get(k)}}
+                if not data.get("trading_symbol"):
+                    data = self._apply_symbol_factory(self._apply_alias_to_data(data))
+                logger.info(
+                    f"[STAGE 2] BUY reply reused parent contract {data.get('trading_symbol') or data.get('strike')}."
+                )
+            checked = self._reject_premium_as_strike(data, parent)
+            if checked is None:
+                return data
+            data = checked
         if action == "BUY" and not is_reply and data.get("trading_symbol") and self._has_symbol_fields(data):
             key = self._normalize_for_match(child)
             if len(key) >= 12:

@@ -328,10 +328,20 @@ class Config:
 
     # Single-leg only: place a broker LIMIT at range edge and poll order status (spreads still use LTP queue)
     # SELL → limit price = range low (minimum premium for short).
-    # BUY never rests a limit: it waits for the level, and is skipped when price is already past it.
+    # BUY never rests a limit: it waits for the level. A small overshoot queues a short pullback.
     ENTRY_SINGLE_LIMIT_ORDER = os.getenv("ENTRY_SINGLE_LIMIT_ORDER", "true").lower() == "true"
-    # A plain or range BUY is skipped when price is already more than this many points above its level.
+    # A plain or range BUY may fill this many points above its stated buy level.
     ENTRY_BREAKOUT_BUFFER_PTS = max(0.0, float(os.getenv("ENTRY_BREAKOUT_BUFFER_PTS", "2")))
+    # If LTP is above the buy buffer but within this many extra points, wait for a pullback.
+    ENTRY_PULLBACK_WAIT_PTS = max(0.0, float(os.getenv("ENTRY_PULLBACK_WAIT_PTS", "8")))
+    ENTRY_PULLBACK_WAIT_MIN = max(1, int(os.getenv("ENTRY_PULLBACK_WAIT_MIN", "8")))
+    # Breakout fills only while LTP is this many points through the trigger, unless Active released the hold.
+    ENTRY_BREAKOUT_CHASE_PTS = max(0.0, float(os.getenv("ENTRY_BREAKOUT_CHASE_PTS", "5")))
+    # Wait for a pullback when the fill would leave this many points or fewer to T1.
+    # Cheaper contracts use a smaller floor so Nifty-style 5-10 point T1 ladders still fill.
+    ENTRY_MIN_T1_REWARD_PTS = max(0.0, float(os.getenv("ENTRY_MIN_T1_REWARD_PTS", "8")))
+    # Hold live channel messages briefly so a burst can run in send-time order. 0 disables.
+    SIGNAL_REORDER_WINDOW_SEC = max(0.0, float(os.getenv("SIGNAL_REORDER_WINDOW_SEC", "4")))
     # Live channel entries older than this are skipped; exits and updates still apply. 0 disables.
     SIGNAL_LIVE_ENTRY_MAX_AGE_MIN = max(0, int(os.getenv("SIGNAL_LIVE_ENTRY_MAX_AGE_MIN", "10")))
     # Failover protection: rest a LIMIT target at the broker. When false, the bot monitors targets.
@@ -343,7 +353,7 @@ class Config:
     SIGNAL_CATCHUP_ENTRY_MAX_AGE_MIN = max(5, int(os.getenv("SIGNAL_CATCHUP_ENTRY_MAX_AGE_MIN", "20")))
     SIGNAL_CATCHUP_LIMIT = max(10, int(os.getenv("SIGNAL_CATCHUP_LIMIT", "40")))
     TELEGRAM_HTTP_RETRIES = max(1, int(os.getenv("TELEGRAM_HTTP_RETRIES", "3")))
-    # Kept for deploy compatibility. BUY chase now uses the channel T1 ceiling, not R:R.
+    # Kept for deploy compatibility. BUY chase uses remaining T1 points, not this unused R:R floor.
     CHASE_MIN_RR = max(0.0, float(os.getenv("CHASE_MIN_RR", "1.0")))
     # Kept for deploy compatibility. BUY chase no longer selects a target by this index.
     CHASE_RR_TARGET_INDEX = min(3, max(1, int(os.getenv("CHASE_RR_TARGET_INDEX", "1"))))

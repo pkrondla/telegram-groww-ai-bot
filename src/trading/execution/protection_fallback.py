@@ -28,6 +28,11 @@ MAX_TARGET_ATTEMPTS = 2
 REJECTED = {"REJECTED", "FAILED", "REJECT"}
 _MARGIN_REMARK = re.compile(r"margin|insufficient|shortfall|funds|balance", re.I)
 _RMS_REJECT_RE = re.compile(r"\brms\b|margin\s*exceed|margin|insufficient|shortfall", re.I)
+_DEAD_ORDER_RE = re.compile(
+    r"placed today|not from today|order status is available only|does not exist|not exist|not found",
+    re.I,
+)
+SYNC_ERROR_ALERT_AFTER = 3
 _GUARD = threading.RLock()
 _SENSITIVE = re.compile(
     r"authorization|token|secret|api[_-]?key|password|totp|cookie|credential", re.I
@@ -67,6 +72,10 @@ def _status(payload: dict) -> str:
 def _backoff(attempts: int) -> int:
     steps = (5, 15, 30, 60, 120, 300)
     return steps[min(max(int(attempts), 1), len(steps)) - 1]
+
+
+def is_dead_order_error(err: str) -> bool:
+    return bool(_DEAD_ORDER_RE.search(str(err or "")))
 
 
 def wait_for_broker(check, delays=None) -> bool:
@@ -805,11 +814,10 @@ class ProtectionFallbackMixin:
         uncovered = max(0, qty - covered)
         if covered > qty:
             state["conflict"] = True
-            self._pf_event_alert(
+            self._pf_alert(
                 state,
-                "conflict",
-                f"⚠️ {state['symbol']}: existing sell orders cover {covered} units, "
-                f"but the open position is {qty}. Check Groww for duplicate orders.",
+                f"🚨 {state['symbol']}: duplicate sell orders cover {covered} units, "
+                f"but the open position is {qty}. Check Groww immediately.",
             )
 
         if uncovered > 0:
@@ -944,6 +952,28 @@ class ProtectionFallbackMixin:
             self._pf_save(state)
         return False
 
+    def _pf_mark_dead_order(self, order: dict) -> None:
+        order["status"] = "EXPIRED"
+        order["expired_unverified"] = True
+        order["dead"] = True
+
+    def _pf_recover_from_today_list(self, state: dict, order: dict) -> bool:
+        try:
+            today_orders = self._pf_list("regular", state["segment"])
+        except Exception:
+            return False
+        match = next(
+            (
+                o for o in today_orders
+                if str(o.get("groww_order_id") or "") == str(order.get("id") or "")
+            ),
+            None,
+        )
+        if match is None:
+            return False
+        self._pf_apply_order(order, match)
+        return True
+
     def _pf_refresh(self, state: dict, order: dict | None) -> None:
         if not order or _terminal(order):
             return
@@ -962,22 +992,14 @@ class ProtectionFallbackMixin:
                 )
                 self._pf_apply_order(order, payload)
             except Exception as second:
-                if order.get("day") and order["day"] < self._today_ist_iso():
-                    # DAY orders expire at the end of their trading session.
-                    today_orders = self._pf_list("regular", state["segment"])
-                    match = next(
-                        (
-                            o for o in today_orders
-                            if str(o.get("groww_order_id") or "") == str(order["id"])
-                        ),
-                        None,
-                    )
-                    if match is not None:
-                        self._pf_apply_order(order, match)
+                dead = is_dead_order_error(str(first)) or is_dead_order_error(str(second))
+                previous_day = bool(order.get("day") and order["day"] < self._today_ist_iso())
+                if dead or previous_day:
+                    # DAY ids from a prior session, or Groww refusing a stale id, must not loop.
+                    if self._pf_recover_from_today_list(state, order):
                         return
-                    if self._is_stale_oco_error(str(first)) or self._is_stale_oco_error(str(second)):
-                        order["status"] = "EXPIRED"
-                        order["expired_unverified"] = True
+                    if dead or self._is_stale_oco_error(str(first)) or self._is_stale_oco_error(str(second)):
+                        self._pf_mark_dead_order(order)
                         return
                 raise second
 
@@ -994,6 +1016,10 @@ class ProtectionFallbackMixin:
         try:
             self._pf_refresh(state, order)
             if _terminal(order):
+                self._pf_save(state)
+                return True
+            if order.get("dead"):
+                self._pf_mark_dead_order(order)
                 self._pf_save(state)
                 return True
             if not order.get("id"):
@@ -1065,6 +1091,27 @@ class ProtectionFallbackMixin:
             return existing
         if existing:
             self._pf_archive(pair, side)
+
+        try:
+            _, broker_qty = self._pf_position(state)
+        except Exception:
+            broker_qty = 0
+        if broker_qty <= 0:
+            state["last_error"] = "No open long position to cover with a sell"
+            return None
+        open_sells = self._pf_open_sell_qty(state)
+        # Linked SL+target of this pair cover the same qty; count a new sell only when
+        # live sells already exceed the long, which is the duplicate-cover case.
+        if open_sells > broker_qty:
+            state["conflict"] = True
+            self._pf_event_alert(
+                state,
+                "duplicate-sells",
+                f"⚠️ {state['symbol']}: sell orders already cover {open_sells} units "
+                f"against a {broker_qty}-unit position. No additional covering sell was sent.",
+            )
+            return None
+        qty = min(qty, broker_qty)
 
         if side == "sl":
             order_type = "SL"
@@ -1281,13 +1328,25 @@ class ProtectionFallbackMixin:
     def _pf_native_refresh(self, state: dict, native: dict) -> None:
         if native.get("done"):
             return
-        payload = _unwrap(
-            self.client.get_smart_order(
-                segment=state["segment"],
-                smart_order_type="OCO",
-                smart_order_id=native["id"],
+        try:
+            payload = _unwrap(
+                self.client.get_smart_order(
+                    segment=state["segment"],
+                    smart_order_type="OCO",
+                    smart_order_id=native["id"],
+                )
             )
-        )
+        except Exception as exc:
+            if is_dead_order_error(str(exc)) or self._is_stale_oco_error(str(exc)):
+                native["done"] = True
+                native["cancelled"] = True
+                native["dead"] = True
+                logger.warning(
+                    "[PROTECTION] [%s] Marked dead OCO %s for %s: %s",
+                    self.account_id, native.get("id"), state.get("symbol"), exc,
+                )
+                return
+            raise
         if not isinstance(payload, dict):
             raise RuntimeError(f"Could not read OCO {native['id']}")
         status = _status(payload)
@@ -1489,8 +1548,71 @@ class ProtectionFallbackMixin:
                         )
                     )
         self._pf_save(state)
+        live_errors = [
+            err for err in errors
+            if not (is_dead_order_error(str(err)) or self._is_stale_oco_error(str(err)))
+        ]
+        if live_errors:
+            raise live_errors[0]
         if errors:
-            raise errors[0]
+            self._pf_recover_dead_ids(state, rec)
+
+    def _pf_recover_dead_ids(self, state: dict, rec: dict | None = None) -> bool:
+        """Drop stale order ids and rebuild protection from today's live book."""
+        changed = False
+        for pair in state.get("pairs") or []:
+            for side in ("sl", "target"):
+                order = pair.get(side)
+                if not order:
+                    continue
+                if order.get("dead") or (
+                    _terminal(order) and order.get("expired_unverified")
+                ):
+                    self._pf_archive(pair, side)
+                    changed = True
+        for native in state.get("native") or []:
+            if native.get("dead") and not native.get("converted"):
+                native["done"] = True
+                native["cancelled"] = True
+                changed = True
+        try:
+            self._pf_position(state)
+            self._pf_list("regular", state["segment"])
+            self._pf_list("smart", state["segment"])
+        except Exception as exc:
+            logger.warning(
+                "[PROTECTION] [%s] Dead-id recovery could not reload today's book for %s: %s",
+                self.account_id, state.get("symbol"), exc,
+            )
+        if changed:
+            logger.warning(
+                "[PROTECTION] [%s] Recovered dead protective order ids for %s from the live book.",
+                self.account_id, state.get("symbol"),
+            )
+        return changed
+
+    def _pf_open_sell_qty(self, state: dict) -> int:
+        total = 0
+        try:
+            rows = self._pf_list("regular", state["segment"])
+        except Exception:
+            rows = []
+        for order in rows:
+            if not self._pf_matches(state, order):
+                continue
+            status = _status(order)
+            if status in TERMINAL:
+                continue
+            total += max(0, _i(order.get("quantity")) - _i(order.get("filled_quantity")))
+        try:
+            smart = self._pf_list("smart", state["segment"], status="ACTIVE")
+        except Exception:
+            smart = []
+        for order in smart:
+            if broker_symbol(str(order.get("trading_symbol") or "")) != state["symbol"]:
+                continue
+            total += max(0, _i(order.get("quantity")))
+        return total
 
     def _pf_cancel_all(self, state: dict, *, force: bool = False) -> bool:
         ok = True
@@ -1789,8 +1911,10 @@ class ProtectionFallbackMixin:
         scope = ""
         if status in REJECTED and _MARGIN_REMARK.search(reason):
             # Groww margins a second sell on the same quantity as a fresh short.
+            # Retry the covering target as a position-reducing market exit once price is there.
+            pair["target_as_exit"] = True
             self._pf_monitor_targets_on = self._today_ist_iso()
-            scope = " Targets on this account will be monitored by the bot for the rest of today."
+            scope = " The bot will exit this quantity as a covering sell when the target prints."
             event = "target-margin:" + str(order.get("id") or pair["id"])
             self._alert_rms_reject(
                 symbol=state["symbol"],
@@ -1857,10 +1981,12 @@ class ProtectionFallbackMixin:
                 return
 
             try:
-                if not state.get("initialized"):
-                    if not force and now < _f(state.get("next_retry")):
-                        self._pf_report_status(state)
+                if not force and now < _f(state.get("next_retry")):
+                    if not state.get("initialized") or state.get("last_error"):
+                        if not state.get("initialized"):
+                            self._pf_report_status(state)
                         return
+                if not state.get("initialized"):
                     _, broker_qty = self._pf_position(state)
                     if broker_qty <= 0:
                         # Initial position visibility can lag immediately after a fill.
@@ -2078,11 +2204,13 @@ class ProtectionFallbackMixin:
                     resting = self._pf_resting_targets_allowed(pair)
                     if not resting:
                         pair["monitor_target"] = True
-                    if pair.get("monitor_target"):
+                    if pair.get("monitor_target") or pair.get("target_as_exit"):
                         current_price = ltp()
                         if current_price > 0 and current_price >= target_price:
                             if force or now >= _f(pair.get("software_next_retry")):
                                 self._pf_software_target(state, pair)
+                            continue
+                        if pair.get("target_as_exit"):
                             continue
 
                     if not resting:
@@ -2123,15 +2251,35 @@ class ProtectionFallbackMixin:
                         self.account_id, state["symbol"], (state.get("mismatch") or {}).get("available"),
                     )
                     return
+                state["attempts"] = 0
+                state["next_retry"] = 0
                 self._pf_report_status(state)
             except Exception as exc:
-                state["last_error"] = self._pf_redact(str(exc))
+                err = self._pf_redact(str(exc))
+                if is_dead_order_error(err) or self._is_stale_oco_error(err):
+                    recovered = self._pf_recover_dead_ids(state, rec)
+                    if recovered:
+                        state["last_error"] = ""
+                        state["attempts"] = 0
+                        state["next_retry"] = 0
+                        self._pf_save(state)
+                        self._pf_sync(state, force=True)
+                        return
+                previous = str(state.get("last_error") or "")
+                state["last_error"] = err
                 state["attempts"] = _i(state.get("attempts")) + 1
                 state["next_retry"] = time.time() + _backoff(state["attempts"])
-                logger.warning(
-                    "[PROTECTION] [%s] Sync failed for %s: %s",
-                    self.account_id, state["symbol"], state["last_error"],
-                )
+                if previous != err or _i(state.get("attempts")) <= 1:
+                    logger.warning(
+                        "[PROTECTION] [%s] Sync failed for %s: %s",
+                        self.account_id, state["symbol"], state["last_error"],
+                    )
+                if _i(state.get("attempts")) >= SYNC_ERROR_ALERT_AFTER:
+                    self._pf_event_alert(
+                        state,
+                        "sync-error:" + err[:80],
+                        f"⚠️ {state['symbol']}: repeated protective-order API errors: {state['last_error']}.",
+                    )
                 if not self._pf_is_protected(state):
                     self._pf_report_status(state)
                 else:
@@ -2487,11 +2635,23 @@ class ProtectionFallbackMixin:
                     self._pf_initialize(state, rec)
             self._pf_refresh_all(state, rec)
         except Exception as exc:
-            if resume and time.time() - _f(state.get("exit_requested")) < EXIT_INTENT_SECONDS:
-                return ""
-            if resume:
-                self._pf_restore_after_exit(state)
-            return f"⚠️ EXIT_ALL stopped for {symbol}: could not verify protective orders ({exc})."
+            try:
+                _, broker_qty = self._pf_position(state)
+            except Exception:
+                broker_qty = 0
+            if broker_qty > 0:
+                logger.warning(
+                    "[PROTECTION] [%s] EXIT_ALL for %s continuing after protective-order lookup failed: %s",
+                    self.account_id, symbol, exc,
+                )
+                self._pf_recover_dead_ids(state, rec)
+                self._pf_cancel_all(state, force=True)
+            else:
+                if resume and time.time() - _f(state.get("exit_requested")) < EXIT_INTENT_SECONDS:
+                    return ""
+                if resume:
+                    self._pf_restore_after_exit(state)
+                return f"⚠️ EXIT_ALL stopped for {symbol}: could not verify protective orders ({exc})."
 
         if not self._pf_cancel_all(state, force=not resume):
             started = _f(state.get("exit_requested")) or time.time()

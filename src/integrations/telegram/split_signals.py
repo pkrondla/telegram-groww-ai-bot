@@ -217,6 +217,7 @@ class Turn:
     reply: bool
     ancestors: list[str] = field(default_factory=list)
     signal: object = None
+    sent: float | None = None
     parsed: asyncio.Event = field(default_factory=asyncio.Event)
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -288,6 +289,7 @@ class SplitSignalCoordinator:
             text=_norm(getattr(event, "raw_text", "") or ""),
             reply=bool(getattr(event, "is_reply", False)),
         )
+        turn.sent = event_timestamp(event)
         turns = [t for t in self.turns.get(int(event.chat_id), []) if not t.done.is_set()]
         turns.append(turn)
         self.turns[int(event.chat_id)] = turns
@@ -403,7 +405,10 @@ class SplitSignalCoordinator:
         return None
 
     @staticmethod
-    def position(a, b) -> tuple[int, int]:
+    def position(a, b) -> tuple:
+        if getattr(a, "sent", None) is not None and getattr(b, "sent", None) is not None:
+            if a.sent != b.sent:
+                return a.sent, b.sent
         if a.order and b.order:
             return a.order, b.order
         return a.seq, b.seq
